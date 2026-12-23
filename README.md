@@ -52,7 +52,7 @@ adb shell am start -n com.nasphoto.tv/.MainActivity
 - [原版 Releases（含 Android 4 兼容版与校验值）](https://github.com/SMTM-PH/NasPhotoTV/releases)
 - [原版设计规范 DESIGN.md](https://github.com/SMTM-PH/NasPhotoTV/blob/main/DESIGN.md) · [验收清单](https://github.com/SMTM-PH/NasPhotoTV/blob/main/docs/acceptance.md)
 
-本仓库内仍保留 `AGENTS.md`、`CONTRACT.md`、`DESIGN.md`、`docs/`、`apple/`、`项目约定.md` 等原始文件；本改版的逐项设计与真机验收清单见 [项目约定.md](项目约定.md)。
+本仓库内仍保留 `AGENTS.md`、`CONTRACT.md`、`DESIGN.md`、`docs/`、`apple/` 等上游原始文件，它们不代表本改版的维护约定；本改版的逐项设计与真机验收清单见 [项目约定.md](项目约定.md)。
 
 ## 开源协议
 
