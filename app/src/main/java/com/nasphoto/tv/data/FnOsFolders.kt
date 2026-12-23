@@ -124,6 +124,28 @@ internal class FnOsFolders(
         return if (cut <= 0) "/" else trimmed.substring(0, cut)
     }
 
+    /**
+     * 读取所选文件夹及其全部后代目录各自的媒体（分页拉全，未排序）。
+     * 仅用于「文件夹放映 - 包含子文件夹」：顺序与过滤由 [buildFolderPlaybackQueue] 统一决定。
+     */
+    suspend fun getSubtreeMedia(folderId: String, limit: Int): Map<String, List<MediaItem>> {
+        if (limit <= 0) return emptyMap()
+        if (folderCache[folderId] == null) getFolders()
+        val childrenByParent = folderCache.values
+            .filter { it.parentId.isNotBlank() }
+            .groupBy { it.parentId }
+        val out = LinkedHashMap<String, List<MediaItem>>()
+        val visited = HashSet<String>()
+        suspend fun visit(id: String, depth: Int) {
+            coroutineContext.ensureActive()
+            if (depth > MAX_FOLDER_DEPTH || !visited.add(id)) return
+            out[id] = getMedia(id, limit)
+            for (child in childrenByParent[id].orEmpty()) visit(child.id, depth + 1)
+        }
+        visit(folderId, 0)
+        return out
+    }
+
     suspend fun getMedia(folderId: String, limit: Int): List<MediaItem> {
         if (limit <= 0) return emptyList()
         val path = folderCache[folderId]?.path ?: folderId.removePrefix(ID_PREFIX).also {

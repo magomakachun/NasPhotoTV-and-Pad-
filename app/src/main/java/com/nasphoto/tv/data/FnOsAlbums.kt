@@ -74,31 +74,79 @@ internal class FnOsAlbums(
         onProgress: ((List<MediaItem>) -> Unit)? = null,
     ): List<MediaItem> {
         val state = media.computeIfAbsent(albumId) { ReadState() }
+        val entryNo = NasDiag.nextAlbumEntry(albumId)
+        val startedNs = System.nanoTime()
+        var diagRequests = 0
+        val diagPageLengths = mutableListOf<Int>()
+        var diagLoadedCount = 0
+        NasDiag.log("ALBUM", "ENTER albumId=$albumId fresh=$fresh resume=$resume entryNo=$entryNo pageSizeLimit=500")
         // album/photos 有时不带 total，此时不能把早到的空页当成已读完整。
         val listedCount = AlbumSource.entries.firstNotNullOfOrNull { source ->
             listedAlbums[source]?.firstOrNull { it.id == albumId }?.itemCount
         } ?: 0
-        return state.read(
-            resume = resume,
-            onProgress = onProgress,
-            useCache = !fresh,
-            listedCount = listedCount,
-            current = { media[albumId] === state },
-            getPage = { offset ->
-                getJson(
-                    "/p/api/v1/album/photos",
-                    listOf(
-                        "album_id" to albumId,
-                        "sort_by" to "date_time",
-                        "sort_direction" to "desc",
-                        "offset" to offset.toString(),
-                        "limit" to "500",
-                    ),
-                )
-            },
-            parse = { parseMedia(it)?.copy(albumId = albumId) },
-            key = MediaItem::id,
-        )
+        val wrappedProgress = onProgress?.let { original ->
+            { items: List<MediaItem> ->
+                diagLoadedCount = items.size
+                original(items)
+            }
+        }
+        try {
+            val result = state.read(
+                resume = resume,
+                onProgress = wrappedProgress,
+                useCache = !fresh,
+                listedCount = listedCount,
+                pageLimit = MEDIA_PAGE_LIMIT,
+                current = { media[albumId] === state },
+                getPage = { offset ->
+                    diagRequests++
+                    val requestStartNs = System.nanoTime()
+                    NasDiag.log(
+                        "ALBUM",
+                        "REQUEST albumId=$albumId entryNo=$entryNo requestNo=$diagRequests offset=$offset limit=$MEDIA_PAGE_LIMIT",
+                    )
+                    getJson(
+                        "/p/api/v1/album/photos",
+                        listOf(
+                            "album_id" to albumId,
+                            "sort_by" to "date_time",
+                            "sort_direction" to "desc",
+                            "offset" to offset.toString(),
+                            "limit" to MEDIA_PAGE_LIMIT.toString(),
+                        ),
+                    ).also { response ->
+                        val pageLength = response.optJSONArray("list")?.length() ?: 0
+                        val pageElapsedMs = (System.nanoTime() - requestStartNs) / 1_000_000L
+                        diagPageLengths += pageLength
+                        NasDiag.log(
+                            "ALBUM",
+                            "PAGE albumId=$albumId entryNo=$entryNo requestNo=$diagRequests offset=$offset " +
+                                "listLength=$pageLength total=${response.opt("total")} elapsedMs=$pageElapsedMs",
+                        )
+                    }
+                },
+                parse = { parseMedia(it)?.copy(albumId = albumId) },
+                key = MediaItem::id,
+            )
+            diagLoadedCount = result.size
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            NasDiag.log(
+                "ALBUM",
+                "EXIT albumId=$albumId entryNo=$entryNo requests=$diagRequests elapsedMs=$elapsedMs " +
+                    "pageSizeLimit=500 pageLengths=${diagPageLengths.joinToString(",")} loadedCount=$diagLoadedCount",
+            )
+            NasDiag.compareAlbumLoad(albumId, result)
+            return result
+        } catch (failure: Throwable) {
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            NasDiag.log(
+                "ALBUM",
+                "EXIT_FAIL albumId=$albumId entryNo=$entryNo requests=$diagRequests elapsedMs=$elapsedMs " +
+                    "pageSizeLimit=500 pageLengths=${diagPageLengths.joinToString(",")} " +
+                    "loadedCount=$diagLoadedCount error=${failure.javaClass.simpleName}:${failure.message}",
+            )
+            throw failure
+        }
     }
 
     fun findMedia(id: String): MediaItem? =
@@ -134,13 +182,15 @@ internal class FnOsAlbums(
             onProgress: ((List<T>) -> Unit)?,
             useCache: Boolean = false,
             listedCount: Int = 0,
+            /** 媒体列表响应没有 total，必须用末页条数 < limit 或空页判定读完；目录分页保持原逻辑。 */
+            pageLimit: Int? = null,
             current: () -> Boolean = { true },
             getPage: suspend (Long) -> JSONObject,
             parse: (JSONObject) -> T?,
             key: (T) -> String,
         ): List<T> = lock.withLock {
             check(current()) { "相册授权已更新" }
-            if (useCache) complete?.takeIf { it.size >= listedCount }?.let { return@withLock it }
+            if (useCache) complete?.let { return@withLock it }
             complete = null
             val cursor = checkpoint?.takeIf { resume } ?: Cursor()
             checkpoint = null
@@ -150,7 +200,7 @@ internal class FnOsAlbums(
                     coroutineContext.ensureActive()
                     check(current()) { "相册授权已更新" }
                     val response = getPage(cursor.offset)
-                    val finished = withContext(Dispatchers.Default) { cursor.append(response, parse, key, listedCount) }
+                    val finished = withContext(Dispatchers.Default) { cursor.append(response, parse, key, listedCount, pageLimit) }
                     coroutineContext.ensureActive()
                     check(current()) { "相册授权已更新" }
                     if (finished) {
@@ -196,17 +246,27 @@ internal class FnOsAlbums(
 
         suspend fun snapshot(): List<T> = withContext(Dispatchers.Default) { items.values.toList() }
 
-        suspend fun append(data: JSONObject, parse: (JSONObject) -> T?, key: (T) -> String, listedCount: Int): Boolean {
-            val reported = positiveTotal(data)
-            if (reported > 0) {
-                check(reported >= listedCount) { "相册数量少于目录记录，请刷新" }
-                check(total <= 0 || reported == total) { "相册数量已变化，请重新读取" }
-                total = reported
+        suspend fun append(
+            data: JSONObject,
+            parse: (JSONObject) -> T?,
+            key: (T) -> String,
+            listedCount: Int,
+            pageLimit: Int? = null,
+        ): Boolean {
+            if (pageLimit == null) {
+                val reported = positiveTotal(data)
+                if (reported > 0) {
+                    check(reported >= listedCount) { "相册数量少于目录记录，请刷新" }
+                    check(total <= 0 || reported == total) { "相册数量已变化，请重新读取" }
+                    total = reported
+                }
             }
             val page = data.optJSONArray("list")
                 ?: if (data.optInt("total", -1) == 0 && data.isNull("list")) JSONArray()
                 else error("飞牛相册返回格式异常（缺少列表）")
             if (page.length() == 0) {
+                // 媒体接口不返回 total：空页就是读完；目录分页保留旧的安全校验。
+                if (pageLimit != null) return true
                 if (total > items.size || total <= 0 && listedCount > items.size) throw Incomplete()
                 return true
             }
@@ -217,9 +277,12 @@ internal class FnOsAlbums(
                 items.putIfAbsent(key(item), item)
             }
             if (items.size == previousSize) throw Incomplete()
-            check(total <= 0 || items.size <= total) { "相册数量已变化，请重新读取" }
+            if (pageLimit == null) {
+                check(total <= 0 || items.size <= total) { "相册数量已变化，请重新读取" }
+            }
             // 包括分页边界的重复记录，服务端按原始记录条数计 offset。
             offset += page.length()
+            if (pageLimit != null) return page.length() < pageLimit
             return total == items.size
         }
     }
@@ -230,5 +293,6 @@ internal class FnOsAlbums(
         // 用每次操作的请求次数防止无穷翻页。到达保护线保留断点，不能当作完整列表。
         const val MAX_PAGES_PER_ATTEMPT = 2_048
         const val PROGRESS_STEP = 2_000
+        const val MEDIA_PAGE_LIMIT = 500
     }
 }

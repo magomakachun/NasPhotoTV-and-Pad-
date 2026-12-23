@@ -49,7 +49,9 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -71,16 +73,31 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 import kotlin.math.roundToInt
 import com.nasphoto.tv.ui.common.MediaImage
 import com.nasphoto.tv.ui.common.rememberBackgroundState
 import com.nasphoto.tv.data.SettingsStore
+import com.nasphoto.tv.data.NasDiag
 import com.nasphoto.tv.data.FavoritesStore
+import com.nasphoto.tv.data.SortDirection
+import com.nasphoto.tv.data.SortKey
+import com.nasphoto.tv.data.SortOrder
+import com.nasphoto.tv.data.SortScope
+import com.nasphoto.tv.data.resolveSlideshowStartIndex
+import com.nasphoto.tv.data.AnchorLocateOnce
+import com.nasphoto.tv.data.shouldResetGridToTopOnSortChange
+import com.nasphoto.tv.data.logWatchAnchorUse
+import com.nasphoto.tv.data.logWatchAnchorLocate
+import com.nasphoto.tv.data.WatchAnchorSource
+import com.nasphoto.tv.data.buildFolderPlaybackQueue
+import com.nasphoto.tv.data.buildPlaybackQueue
+import com.nasphoto.tv.data.folderPlaybackScopeLabel
+import com.nasphoto.tv.data.orderFolders
 import com.nasphoto.tv.data.model.Album
 import com.nasphoto.tv.data.model.AlbumType
 import com.nasphoto.tv.data.model.MediaItem
-import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.data.model.Person
 import com.nasphoto.tv.ui.AppRoute
 import com.nasphoto.tv.ui.LibraryState
@@ -134,6 +151,8 @@ fun LibraryScreen(
     onRetryTimeline: () -> Unit = onRetryLibrary,
     onRetryAlbums: () -> Unit = onRetryLibrary,
     onLoadAlbumPages: (suspend (String, Boolean, (List<MediaItem>) -> Unit) -> List<MediaItem>?)? = null,
+    /** 文件夹放映「包含子文件夹」：拉取所选文件夹及全部子文件夹的媒体（key 为 folder: 口径的 album id）。 */
+    onLoadFolderSubtreeMedia: (suspend (String) -> Map<String, List<MediaItem>>?)? = null,
 ) {
     val galleryColumns = SettingsStore.galleryColumns
     var selectedTab by rememberSaveable(state.selectedTabIndex) {
@@ -151,6 +170,9 @@ fun LibraryScreen(
     var homeFocusZone by rememberSaveable { mutableStateOf(HomeFocusZone.STRIP) }
     var homeHasFocus by remember { mutableStateOf(false) }
     var openedAlbumId by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(openedAlbumId) {
+        NasDiag.log("UI", "OPENED_ALBUM id=${openedAlbumId ?: "<none>"} tab=$selectedTab")
+    }
     var openedMediaTypeId by rememberSaveable { mutableStateOf<String?>(null) }
     var openedPersonId by rememberSaveable { mutableStateOf<String?>(null) }
     var openedSmartAlbumId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -168,6 +190,9 @@ fun LibraryScreen(
     var folderFocusIndex by rememberSaveable { mutableIntStateOf(0) }
     // 进入全屏看图或设置后，继续保留目录的返回落点。
     var folderReturnIndices by rememberSaveable { mutableStateOf(emptyMap<String, Int>()) }
+    // 详情页状态按相册/入口 key 暂存：退出详情回网格、切顶栏 Tab 再进入时
+    // 恢复 resume / lastIndex / focusedId / 网格滚动位置，避免整册重拉和回顶。
+    val detailStateHolder = rememberSaveableStateHolder()
 
     // 派生数据（全部空安全）
     val showMediaTypes = selectedTab == LibraryTab.MEDIA_TYPES
@@ -199,8 +224,9 @@ fun LibraryScreen(
         }
     }
     // recent 是当前 NAS 账号的图库时间线，完整加载后包含所有日期。
+    val showFullDate = SettingsStore.showFullDate
     val familyData by key(state.ownerAccountId) {
-        rememberBackgroundState(trackReviewDate, state.recent, reviewDate) {
+        rememberBackgroundState(trackReviewDate, state.recent, reviewDate, showFullDate) {
             if (trackReviewDate) onThisDayCollections(state.recent, reviewDate) else null
         }
     }
@@ -269,6 +295,7 @@ fun LibraryScreen(
     val sectionFocus = remember { PendingFocus() }
     val contentFocus = remember { PendingFocus() } // 主内容精确落点
     LaunchedEffect(selectedTab) {
+        NasDiag.log("UI", "TAB_ACTIVE tab=${selectedTab.name} openedAlbumId=${openedAlbumId ?: "<none>"}")
         if (selectedTab != LibraryTab.FIND) onPrioritizeYear(null)
     }
     // 刷新后已不可读的相册不可保留详情，也不能在后续翻页时意外重新打开。
@@ -305,6 +332,9 @@ fun LibraryScreen(
         if (requester != null) sectionFocus.request(requester) else contentFocus.requestBlock(BLOCK_CONTENT)
     }
     fun selectTab(tab: LibraryTab) {
+        if (tab != selectedTab) {
+            NasDiag.log("UI", "TAB from=${selectedTab.name} to=${tab.name} openedAlbumId=${openedAlbumId ?: "<none>"}")
+        }
         homeHasFocus = false
         selectedTab = tab
         showCollectionWaterfall = false
@@ -347,6 +377,7 @@ fun LibraryScreen(
                 ViewerRequest(
                     items, 0, collection.title, startSlideshow = true,
                     slideshowKey = SettingsStore.albumSlideshowKey("smart-category:$id"),
+                    anchorKey = SettingsStore.watchAnchorKey("smart-category:$id"),
                 ),
             )
         }
@@ -516,6 +547,9 @@ fun LibraryScreen(
                 selectedTab = selectedTab,
                 requesters = sections.map(sectionRequesters::getValue),
                 columns = galleryColumns.takeIf { activeModule == LibraryTab.CHRONO },
+                sortOrder = SettingsStore.gallerySortOrder.takeIf { selectedTab == LibraryTab.CHRONO },
+                onSelectSortKey = { SettingsStore.setSortKey(SortScope.GALLERY, it) },
+                onToggleSortDirection = { SettingsStore.toggleSortDirection(SortScope.GALLERY) },
                 onUp = { topFocus.request(topRequester(activeModule)) },
                 onSelect = { tab -> if (tab != selectedTab) selectTab(tab) },
                 onDown = { contentFocus.requestBlock(BLOCK_CONTENT) },
@@ -537,96 +571,118 @@ fun LibraryScreen(
                 isEmptyLibrary && (selectedTab == LibraryTab.ALBUMS || selectedTab == LibraryTab.FOLDER) ->
                     LibraryEmptyState(onOpenSettings = { onNavigate(AppRoute.Settings) })
 
-                openedSmartAlbum != null -> SmartCategoryDetailPane(
-                    album = openedSmartAlbum,
-                    onBack = {
-                        openedSmartAlbumId = null
-                        contentFocus.requestBlock(BLOCK_CONTENT)
-                    },
-                    onOpenPhoto = onOpenPhoto,
-                    onOpenVideo = onOpenVideo,
-                    onLoadMedia = onLoadSmartAlbumMedia,
-                    onOpenCollectionViewer = onOpenCollectionViewer,
-                )
+                openedSmartAlbum != null -> detailStateHolder.SaveableStateProvider(
+                    "smart-category:${openedSmartAlbum.id}",
+                ) {
+                    SmartCategoryDetailPane(
+                        album = openedSmartAlbum,
+                        onBack = {
+                            openedSmartAlbumId = null
+                            contentFocus.requestBlock(BLOCK_CONTENT)
+                        },
+                        onOpenPhoto = onOpenPhoto,
+                        onOpenVideo = onOpenVideo,
+                        onLoadMedia = onLoadSmartAlbumMedia,
+                        onOpenCollectionViewer = onOpenCollectionViewer,
+                    )
+                }
 
-                openedMediaType != null -> RemoteMediaDetailPane(
-                    requestId = openedMediaType.album.id,
-                    stateKey = openedMediaType.album.id,
-                    title = openedMediaType.album.name,
-                    contextTitle = openedMediaType.album.name,
-                    loadingText = "正在读取媒体…",
-                    emptyCount = "0 项",
-                    failureTitle = "读取失败",
-                    failureSubtitle = "",
-                    emptyTitle = "暂无此类型的媒体",
-                    emptySubtitle = "",
-                    emptyIcon = Icons.Outlined.Image,
-                    localMedia = openedMediaType.items,
-                    localLoading = typeLoading,
-                    localError = state.timelineError,
-                    onRetryLocal = onRetryTimeline,
-                    onBack = {
-                        openedMediaTypeId = null
-                        contentFocus.requestBlock(BLOCK_CONTENT)
-                    },
-                    onOpenPhoto = onOpenPhoto,
-                    onOpenVideo = onOpenVideo,
-                    onOpenCollectionViewer = onOpenCollectionViewer,
-                )
+                openedMediaType != null -> detailStateHolder.SaveableStateProvider(
+                    openedMediaType.album.id,
+                ) {
+                    RemoteMediaDetailPane(
+                        requestId = openedMediaType.album.id,
+                        stateKey = openedMediaType.album.id,
+                        title = openedMediaType.album.name,
+                        contextTitle = openedMediaType.album.name,
+                        loadingText = "正在读取媒体…",
+                        emptyCount = "0 项",
+                        failureTitle = "读取失败",
+                        failureSubtitle = "",
+                        emptyTitle = "暂无此类型的媒体",
+                        emptySubtitle = "",
+                        emptyIcon = Icons.Outlined.Image,
+                        localMedia = openedMediaType.items,
+                        localLoading = typeLoading,
+                        localError = state.timelineError,
+                        onRetryLocal = onRetryTimeline,
+                        onBack = {
+                            openedMediaTypeId = null
+                            contentFocus.requestBlock(BLOCK_CONTENT)
+                        },
+                        onOpenPhoto = onOpenPhoto,
+                        onOpenVideo = onOpenVideo,
+                        onOpenCollectionViewer = onOpenCollectionViewer,
+                    )
+                }
 
-                openedAlbum != null -> AlbumDetailPane(
-                    album = openedAlbum,
-                    onBack = {
-                        openedAlbumId = null
-                        // 相册网格已随详情页销毁（remember 状态没了），不显式交还焦点就会
-                        // 掉到顶栏 Tab 上 —— 用户得重新按下方向键找回相册。与人物详情同款处理。
-                        contentFocus.requestBlock(BLOCK_CONTENT)
-                    },
-                    onOpenPhoto = onOpenPhoto,
-                    onOpenVideo = onOpenVideo,
-                    onLoadMedia = onLoadAlbumMedia,
-                    onLoadPages = onLoadAlbumPages.takeIf { selectedTab == LibraryTab.ALBUMS },
-                    pinned = openedAlbum.id in pinnedIds,
-                    onTogglePin = if (selectedTab == LibraryTab.ALBUMS) ({
-                        SettingsStore.togglePinnedAlbum(openedAlbum.id)
-                    }) else null,
-                    onOpenCollectionViewer = onOpenCollectionViewer,
-                )
+                openedAlbum != null -> detailStateHolder.SaveableStateProvider(
+                    "album:${openedAlbum.id}",
+                ) {
+                    AlbumDetailPane(
+                        album = openedAlbum,
+                        onBack = {
+                            openedAlbumId = null
+                            // 相册网格已随详情页销毁（remember 状态没了），不显式交还焦点就会
+                            // 掉到顶栏 Tab 上 —— 用户得重新按下方向键找回相册。与人物详情同款处理。
+                            contentFocus.requestBlock(BLOCK_CONTENT)
+                        },
+                        onOpenPhoto = onOpenPhoto,
+                        onOpenVideo = onOpenVideo,
+                        onLoadMedia = onLoadAlbumMedia,
+                        onLoadPages = onLoadAlbumPages.takeIf { selectedTab == LibraryTab.ALBUMS },
+                        pinned = openedAlbum.id in pinnedIds,
+                        onTogglePin = if (selectedTab == LibraryTab.ALBUMS) ({
+                            SettingsStore.togglePinnedAlbum(openedAlbum.id)
+                        }) else null,
+                        onOpenCollectionViewer = onOpenCollectionViewer,
+                        folderAlbums = if (openedAlbum.id.startsWith("folder:")) state.folders else emptyList(),
+                        onLoadFolderSubtreeMedia = onLoadFolderSubtreeMedia,
+                    )
+                }
 
-                openedPlace != null -> RemoteMediaDetailPane(
-                    requestId = openedPlace.id,
-                    stateKey = "place:${openedPlace.id}",
-                    title = openedPlace.name,
-                    contextTitle = "地点 · ${openedPlace.name}",
-                    loadingText = "正在整理此地点的照片与视频…",
-                    emptyCount = "暂无照片或视频",
-                    failureTitle = "读取这个地点失败",
-                    failureSubtitle = "请检查 NAS 连接，然后重试",
-                    emptyTitle = "这个地点暂时没有媒体",
-                    emptySubtitle = "图库更新后会同步到地点列表",
-                    emptyIcon = Icons.Outlined.Place,
-                    onBack = {
-                        openedPlaceId = null
-                        contentFocus.requestBlock(BLOCK_CONTENT)
-                    },
-                    onOpenPhoto = onOpenPhoto,
-                    onOpenVideo = onOpenVideo,
-                    onLoadMedia = onLoadPlaceMedia,
-                    localMedia = localPlaces?.firstOrNull { it.album.id == openedPlace.id }?.media,
-                    onOpenCollectionViewer = onOpenCollectionViewer,
-                )
+                openedPlace != null -> detailStateHolder.SaveableStateProvider(
+                    "place:${openedPlace.id}",
+                ) {
+                    RemoteMediaDetailPane(
+                        requestId = openedPlace.id,
+                        stateKey = "place:${openedPlace.id}",
+                        title = openedPlace.name,
+                        contextTitle = "地点 · ${openedPlace.name}",
+                        loadingText = "正在整理此地点的照片与视频…",
+                        emptyCount = "暂无照片或视频",
+                        failureTitle = "读取这个地点失败",
+                        failureSubtitle = "请检查 NAS 连接，然后重试",
+                        emptyTitle = "这个地点暂时没有媒体",
+                        emptySubtitle = "图库更新后会同步到地点列表",
+                        emptyIcon = Icons.Outlined.Place,
+                        onBack = {
+                            openedPlaceId = null
+                            contentFocus.requestBlock(BLOCK_CONTENT)
+                        },
+                        onOpenPhoto = onOpenPhoto,
+                        onOpenVideo = onOpenVideo,
+                        onLoadMedia = onLoadPlaceMedia,
+                        localMedia = localPlaces?.firstOrNull { it.album.id == openedPlace.id }?.media,
+                        onOpenCollectionViewer = onOpenCollectionViewer,
+                    )
+                }
 
-                openedPerson != null -> PersonDetailPane(
-                    person = openedPerson,
-                    onBack = {
-                        openedPersonId = null
-                        // 详情页里的卡片已随组合销毁，焦点不会自己回来；显式交还给人物列表
-                        contentFocus.requestBlock(BLOCK_CONTENT)
-                    },
-                    onOpenPhoto = onOpenPhoto,
-                    onOpenVideo = onOpenVideo,
-                    onLoadPhotos = onLoadPersonPhotos,
-                )
+                openedPerson != null -> detailStateHolder.SaveableStateProvider(
+                    "person:${openedPerson.id}",
+                ) {
+                    PersonDetailPane(
+                        person = openedPerson,
+                        onBack = {
+                            openedPersonId = null
+                            // 详情页里的卡片已随组合销毁，焦点不会自己回来；显式交还给人物列表
+                            contentFocus.requestBlock(BLOCK_CONTENT)
+                        },
+                        onOpenPhoto = onOpenPhoto,
+                        onOpenVideo = onOpenVideo,
+                        onLoadPhotos = onLoadPersonPhotos,
+                    )
+                }
 
                 // 从原片返回时，等后台生成分组再交还焦点，避免先跳到其他页签或导航按钮。
                 (showFamilyReview && familyData == null) || (openedMediaTypeId != null && typeData == null) ->
@@ -711,6 +767,7 @@ fun LibraryScreen(
                         contentFocus = contentFocus,
                         onUpToMenu = ::focusMenu,
                         onRetry = onRetryTimeline,
+                        sortOrder = SettingsStore.gallerySortOrder,
                     )
 
                     LibraryTab.ALBUMS -> {
@@ -1066,8 +1123,12 @@ private fun FoldersTab(
     }
 
     val crumbs = hierarchy.breadcrumb(currentFolderId)
-    val children = hierarchy.childrenOf(currentFolderId)
-    val entries: List<FolderEntry> = remember(currentFolderId, folders) {
+    val folderOrder = SettingsStore.folderOrder
+    val customOrderIds = SettingsStore.customFolderOrder(currentFolderId.orEmpty())
+    val children = remember(folders, currentFolderId, folderOrder, customOrderIds) {
+        orderFolders(hierarchy.childrenOf(currentFolderId), folderOrder, customOrderIds)
+    }
+    val entries: List<FolderEntry> = remember(currentFolderId, children) {
         buildList<FolderEntry> {
             if (currentFolderId != null) {
                 add(FolderEntry.Up)
@@ -1367,9 +1428,12 @@ private fun AlbumDetailPane(
     pinned: Boolean,
     onTogglePin: (() -> Unit)?,
     onOpenCollectionViewer: ((ViewerRequest) -> Unit)? = null,
+    folderAlbums: List<Album> = emptyList(),
+    onLoadFolderSubtreeMedia: (suspend (String) -> Map<String, List<MediaItem>>?)? = null,
 ) {
     // 相册详情改为按需加载：启动时不再预取每个相册的全部媒体。
     // 大相册会分页拉全，几万条 MediaItem 常驻 Java 堆会挤压视频解码缓冲区。
+    val folderView = album.id.startsWith("folder:")
     RemoteMediaDetailPane(
         requestId = album.id,
         stateKey = "album:${album.id}",
@@ -1380,7 +1444,7 @@ private fun AlbumDetailPane(
         emptyCount = if (onTogglePin == null) "空文件夹" else "空相册",
         failureTitle = "读取这个相册失败了",
         failureSubtitle = "请检查 NAS 连接或相册权限",
-        emptyTitle = "这个相册还是空的",
+        emptyTitle = if (folderView) "这个文件夹还是空的" else "这个相册还是空的",
         emptySubtitle = "NAS 上的「${album.name}」暂无照片或视频",
         emptyIcon = Icons.Outlined.Image,
         onBack = onBack,
@@ -1390,6 +1454,11 @@ private fun AlbumDetailPane(
         onLoadPages = onLoadPages,
         pinned = pinned,
         onTogglePin = onTogglePin,
+        sortable = true,
+        folderView = folderView,
+        folderAlbums = folderAlbums,
+        onLoadFolderSubtreeMedia = onLoadFolderSubtreeMedia,
+        showScrollbar = true,
     )
 }
 
@@ -1453,21 +1522,56 @@ private fun RemoteMediaDetailPane(
     localError: String? = null,
     onRetryLocal: (() -> Unit)? = null,
     onOpenCollectionViewer: ((ViewerRequest) -> Unit)? = null,
+    /** 普通相册/文件夹详情开启排序：文件使用 SortScope.FOLDER，相册使用 SortScope.ALBUM，各自独立存档。 */
+    sortable: Boolean = false,
+    /** 文件夹视图详情：显示「包含子文件夹」放映开关，并支持递归子文件夹放映。 */
+    folderView: Boolean = false,
+    /** 完整目录树（folderView 时用于按当前排序递归子文件夹）。 */
+    folderAlbums: List<Album> = emptyList(),
+    /** 拉取所选文件夹及全部子文件夹的媒体（key 为 [Album.id]）；null 表示读取失败。 */
+    onLoadFolderSubtreeMedia: (suspend (String) -> Map<String, List<MediaItem>>?)? = null,
+    /** 浏览页右侧滚动条（相册 / 文件夹详情开启；其它通用列表保持关闭）。 */
+    showScrollbar: Boolean = false,
 ) {
     var remoteMedia by remember(stateKey) { mutableStateOf(DetailMedia(loading = true)) }
     var resume by rememberSaveable(stateKey) { mutableStateOf(false) }
     var retryVersion by remember(stateKey) { mutableIntStateOf(0) }
     val mediaState = localMedia?.let { DetailMedia(it, localLoading, localError) } ?: remoteMedia
     val readyItems = mediaState.items
+    val sortScope = if (folderView) SortScope.FOLDER else SortScope.ALBUM
+    val sortOrder = if (sortable) SettingsStore.sortOrder(sortScope) else null
+    val displayItems = remember(readyItems, sortOrder) {
+        if (sortOrder != null) sortOrder.sorted(readyItems) else readyItems
+    }
     val columns = SettingsStore.galleryColumns
+    val nas = SettingsStore.nas
+    val slideshowKey = remember(nas, stateKey) { SettingsStore.albumSlideshowKey(stateKey) }
+    val anchorKey = remember(nas, stateKey) { SettingsStore.watchAnchorKey(stateKey) }
+    val anchor = SettingsStore.watchAnchor(anchorKey)
     var lastIndex by rememberSaveable(stateKey) { mutableIntStateOf(0) }
     var focusedId by rememberSaveable(stateKey) { mutableStateOf<String?>(null) }
-    val focusedIndex = remember(readyItems, focusedId, lastIndex) {
-        readyItems.restoreCardIndex(focusedId, lastIndex) { it.id }
+    // 每次进入网格（Tab 进入 / 照片页返回重建组合）只做一次锚点定位的护栏。
+    val anchorLocate = remember(stateKey) { AnchorLocateOnce() }
+    val anchorEntryNs = remember(stateKey) { System.nanoTime() }
+    val focusedIndex = remember(displayItems, focusedId, lastIndex) {
+        displayItems.restoreCardIndex(focusedId, lastIndex) { it.id }
     }
     val gridState = rememberLazyGridState(
         initialFirstVisibleItemIndex = (focusedIndex / columns) * columns,
     )
+    val sortRequesters = remember { List(3) { FocusRequester() } }
+    val sortKeySeen = remember(stateKey) { mutableStateOf(sortOrder) }
+    // 浏览网格置顶：切换排序后回到第一行；进入入口时状态本就从 0 开始，从看图返回时
+    // 由 SaveableStateHolder 恢复原焦点与滚动位置，不在这里回顶。不影响放映续播。
+    LaunchedEffect(sortOrder, anchorLocate.resolved) {
+        val anchorPending = anchor != null && !anchorLocate.resolved
+        if (shouldResetGridToTopOnSortChange(sortKeySeen.value, sortOrder, anchorPending)) {
+            sortKeySeen.value = sortOrder
+            lastIndex = 0
+            focusedId = null
+            gridState.scrollToItem(0)
+        }
+    }
     val backRequester = remember { FocusRequester() }
     val retryRequester = remember { FocusRequester() }
     val playRequester = remember { FocusRequester() }
@@ -1477,16 +1581,120 @@ private fun RemoteMediaDetailPane(
     val innerFocus = remember { PendingFocus() }
     val mediaFocus = remember { PendingFocus() }
     val complete = !mediaState.loading && mediaState.error == null
-    val photos = remember(readyItems, complete) {
-        if (complete) readyItems.filter { it.type == MediaType.PHOTO } else emptyList()
+    val queueSort = SettingsStore.sortOrder(sortScope)
+    val directPhotos = remember(readyItems, queueSort, complete) {
+        if (complete) buildPlaybackQueue(readyItems, queueSort, photosOnly = true) else emptyList()
     }
-    val nas = SettingsStore.nas
-    val slideshowKey = remember(nas, stateKey) { SettingsStore.albumSlideshowKey(stateKey) }
-    val playAction = onOpenCollectionViewer?.takeIf { photos.isNotEmpty() }?.let { open ->
-        { returnTo: PlaybackReturn ->
+    val includeSubfolders = folderView && SettingsStore.folderPlaybackIncludeSubfolders
+    val folderOrder = SettingsStore.folderOrder
+    val includeRequester = remember { FocusRequester() }
+    val folderOrderRequester = remember { FocusRequester() }
+    val folderOrderEditRequester = remember { FocusRequester() }
+    var folderOrderEditorOpen by remember(stateKey) { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
+    var subtreeMedia by remember(stateKey) { mutableStateOf<Map<String, List<MediaItem>>?>(null) }
+    var preparingPlayback by remember(stateKey) { mutableStateOf(false) }
+    var playbackNotice by remember(stateKey) { mutableStateOf<String?>(null) }
+    LaunchedEffect(stateKey, folderAlbums) { subtreeMedia = null }
+    LaunchedEffect(includeSubfolders) { playbackNotice = null }
+    val scopeText = if (folderView) folderPlaybackScopeLabel(title, includeSubfolders) else contextTitle
+    val openViewer = onOpenCollectionViewer
+    val playAvailable = openViewer != null && complete && (folderView || directPhotos.isNotEmpty())
+
+    fun startIndexFor(queue: List<MediaItem>): Int = resolveSlideshowStartIndex(
+        queue = queue,
+        anchor = SettingsStore.watchAnchor(anchorKey),
+        mode = SettingsStore.slideshowStartMode,
+    )
+
+    fun startPlayback(returnTo: PlaybackReturn) {
+        if (preparingPlayback) return
+        playbackNotice = null
+        if (folderView && includeSubfolders) {
+            val cached = subtreeMedia
+            if (cached == null) {
+                val loader = onLoadFolderSubtreeMedia
+                if (loader == null) {
+                    playbackNotice = "暂时无法读取子文件夹，请检查 NAS 连接后重试"
+                    return
+                }
+                preparingPlayback = true
+                coroutineScope.launch {
+                    val loaded = loader(requestId)
+                    preparingPlayback = false
+                    if (loaded == null) {
+                        playbackNotice = "读取子文件夹失败，请稍后重试"
+                        return@launch
+                    }
+                    subtreeMedia = loaded
+                    val queue = buildFolderPlaybackQueue(
+                        rootFolderId = requestId,
+                        folders = folderAlbums,
+                        mediaByFolder = loaded,
+                        sortOrder = SettingsStore.sortOrder(sortScope),
+                        folderOrder = SettingsStore.folderOrder,
+                        includeSubfolders = true,
+                        photosOnly = true,
+                        customFolderOrders = SettingsStore.activeCustomFolderOrders(),
+                    )
+                    if (queue.isEmpty()) {
+                        playbackNotice = "「$title」及其子文件夹里没有可放映的照片"
+                        return@launch
+                    }
+                    playbackReturn = returnTo
+                    openViewer?.invoke(
+                        ViewerRequest(
+                            queue, startIndexFor(queue), scopeText,
+                            startSlideshow = true,
+                            slideshowKey = slideshowKey,
+                            anchorKey = anchorKey,
+                            scopeLabel = scopeText,
+                        ),
+                    )
+                }
+                return
+            }
+            val queue = buildFolderPlaybackQueue(
+                rootFolderId = requestId,
+                folders = folderAlbums,
+                mediaByFolder = cached,
+                sortOrder = SettingsStore.sortOrder(sortScope),
+                folderOrder = SettingsStore.folderOrder,
+                includeSubfolders = true,
+                photosOnly = true,
+                customFolderOrders = SettingsStore.activeCustomFolderOrders(),
+            )
+            if (queue.isEmpty()) {
+                playbackNotice = "「$title」及其子文件夹里没有可放映的照片"
+                return
+            }
             playbackReturn = returnTo
-            open(ViewerRequest(photos, 0, contextTitle, startSlideshow = true, slideshowKey = slideshowKey))
+            openViewer?.invoke(
+                ViewerRequest(
+                    queue, startIndexFor(queue), scopeText,
+                    startSlideshow = true,
+                    slideshowKey = slideshowKey,
+                    anchorKey = anchorKey,
+                    scopeLabel = scopeText,
+                ),
+            )
+            return
         }
+        val queue = directPhotos
+        if (queue.isEmpty()) {
+            playbackNotice = if (folderView) "「$title」里没有可放映的照片" else "这里还没有可放映的照片"
+            return
+        }
+        playbackReturn = returnTo
+        openViewer?.invoke(
+            ViewerRequest(
+                queue, startIndexFor(queue), scopeText,
+                startSlideshow = true,
+                slideshowKey = slideshowKey,
+                anchorKey = anchorKey,
+                scopeLabel = scopeText.takeIf { folderView }.orEmpty(),
+            ),
+        )
     }
 
     LaunchedEffect(stateKey, retryVersion, localMedia != null) {
@@ -1508,24 +1716,93 @@ private fun RemoteMediaDetailPane(
     }
     BackHandler { onBack() }
 
-    val hasItems = readyItems.isNotEmpty()
+    val hasItems = displayItems.isNotEmpty()
+    val sortBarVisible = sortOrder != null && hasItems
+    val folderToggleVisible = folderView && complete
     val waitForRestore = mediaState.loading && (playbackReturn != null ||
-        focusedId != null && readyItems.getOrNull(focusedIndex)?.id != focusedId)
+        focusedId != null && displayItems.getOrNull(focusedIndex)?.id != focusedId)
+    // 有锚点时，网格首次落点交给锚点定位 effect（只定位一次），避免先落顶部再跳转。
+    val anchorOwnsContent = anchor != null && hasItems
     // 只有首次可用或目标页到达才恢复焦点。追加下一页不能把焦点从页头抢回网格。
-    LaunchedEffect(stateKey, hasItems, waitForRestore, !hasItems && mediaState.error != null) {
+    LaunchedEffect(stateKey, hasItems, waitForRestore, !hasItems && mediaState.error != null, anchorOwnsContent) {
+        if (anchorOwnsContent) return@LaunchedEffect
         when {
             waitForRestore -> innerFocus.request(backRequester)
-            playAction != null && playbackReturn == PlaybackReturn.PLAY -> innerFocus.request(playRequester)
-            playAction != null && playbackReturn == PlaybackReturn.SETTINGS -> innerFocus.request(slideshowSettingsRequester)
+            playAvailable && playbackReturn == PlaybackReturn.PLAY -> innerFocus.request(playRequester)
+            playAvailable && playbackReturn == PlaybackReturn.SETTINGS -> innerFocus.request(slideshowSettingsRequester)
             hasItems -> mediaFocus.requestBlock(BLOCK_CONTENT)
             mediaState.error != null -> innerFocus.request(retryRequester)
             else -> innerFocus.request(backRequester)
         }
         if (!waitForRestore && hasItems) playbackReturn = null
     }
+    // 统一最后观看锚点：进入网格后只定位一次；分页未覆盖锚点前等待，数据读完仍找不到才回退顶部。
+    LaunchedEffect(stateKey, displayItems, mediaState.loading, anchor?.itemId, anchor?.at) {
+        val decision = anchorLocate.next(
+            items = displayItems,
+            anchor = anchor,
+            loading = mediaState.loading,
+            error = mediaState.error != null,
+        )
+        if (!decision.shouldRun) return@LaunchedEffect
+        val currentAnchor = anchor
+        val itemId = currentAnchor?.itemId
+        if (decision.emitCheck) {
+            NasDiag.log(
+                "ANCHOR",
+                "CHECK albumId=$requestId itemId=${itemId ?: "<null>"} attempt=${decision.attempts} " +
+                    "loadedCount=${decision.loadedCount} complete=${decision.complete} loading=${mediaState.loading}",
+            )
+        }
+        if (!decision.emitFinal) return@LaunchedEffect
+        val elapsedMs = (System.nanoTime() - anchorEntryNs) / 1_000_000L
+        if (decision.emitBeforeAfter) {
+            NasDiag.log(
+                "ANCHOR",
+                "BEFORE albumId=$requestId itemId=${itemId ?: "<null>"} " +
+                    "loadedCount=${decision.loadedCount} complete=${decision.complete}",
+            )
+        }
+        if (currentAnchor != null) {
+            if (decision.hit) {
+                lastIndex = decision.index
+                focusedId = currentAnchor.itemId
+            } else {
+                // 条目已删：安全回退顶部，只尝试一次，不重试。
+                lastIndex = 0
+                focusedId = null
+            }
+            playbackReturn = null
+        } else {
+            val restored = displayItems.restoreCardIndex(focusedId, lastIndex) { it.id }
+            lastIndex = restored
+            focusedId = displayItems.getOrNull(restored)?.id
+        }
+        val locatedIndex = if (currentAnchor != null) decision.index else lastIndex
+        logWatchAnchorUse(currentAnchor, locatedIndex, decision.hit, decision.reason)
+        logWatchAnchorLocate(
+            albumId = requestId,
+            itemId = itemId,
+            index = locatedIndex,
+            elapsedMs = elapsedMs,
+            attempts = 1,
+            hit = decision.hit,
+            reason = decision.reason,
+            loadedCount = decision.loadedCount,
+            complete = decision.complete,
+        )
+        if (decision.requestFocus) mediaFocus.requestBlock(BLOCK_CONTENT)
+        if (decision.emitBeforeAfter) {
+            NasDiag.log(
+                "ANCHOR",
+                "AFTER albumId=$requestId itemId=${itemId ?: "<null>"} " +
+                    "loadedCount=${decision.loadedCount} complete=${decision.complete}",
+            )
+        }
+    }
     ConsumeBlockRequest(innerFocus, BLOCK_CONTENT) { backRequester }
-    val count = remember(readyItems, complete) {
-        if (complete) countText(readyItems) else "已加载 ${readyItems.size} 项"
+    val count = remember(displayItems, complete) {
+        if (complete) countText(displayItems) else "已加载 ${displayItems.size} 项"
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -1539,18 +1816,107 @@ private fun RemoteMediaDetailPane(
             },
             pinned = pinned,
             onTogglePin = onTogglePin.takeIf { hasItems || complete },
-            playRequester = playRequester.takeIf { playAction != null },
-            playAction = playAction?.let { { it(PlaybackReturn.PLAY) } },
-            slideshowSettingsRequester = slideshowSettingsRequester.takeIf { playAction != null },
-            slideshowSettingsAction = if (playAction != null) ({ slideshowSettingsOpen = true }) else null,
+            playRequester = playRequester.takeIf { playAvailable },
+            playAction = if (playAvailable) ({ startPlayback(PlaybackReturn.PLAY) }) else null,
+            slideshowSettingsRequester = slideshowSettingsRequester.takeIf { playAvailable },
+            slideshowSettingsAction = if (playAvailable) ({ slideshowSettingsOpen = true }) else null,
             backFocusRequester = backRequester,
             onBack = onBack,
             onBackFocusChanged = { },
             onDown = {
-                if (mediaState.error != null) innerFocus.request(retryRequester)
-                else if (hasItems) mediaFocus.requestBlock(BLOCK_CONTENT)
+                when {
+                    mediaState.error != null -> innerFocus.request(retryRequester)
+                    sortBarVisible -> {
+                        runCatching { sortRequesters[0].requestFocus() }
+                        Unit
+                    }
+                    folderToggleVisible -> {
+                        runCatching { includeRequester.requestFocus() }
+                        Unit
+                    }
+                    hasItems -> mediaFocus.requestBlock(BLOCK_CONTENT)
+                }
             },
         )
+        if ((sortOrder != null && hasItems) || folderToggleVisible) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = TvDimen.ScreenPadding, vertical = TvDimen.SpaceXs),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val sortChipsVisible = sortOrder != null && hasItems
+                if (sortOrder != null && hasItems) {
+                    SortOrderChips(
+                        sortOrder = sortOrder,
+                        requesters = sortRequesters,
+                        onSelectKey = { key ->
+                            lastIndex = 0
+                            focusedId = null
+                            SettingsStore.setSortKey(sortScope, key)
+                        },
+                        onToggleDirection = {
+                            lastIndex = 0
+                            focusedId = null
+                            SettingsStore.toggleSortDirection(sortScope)
+                        },
+                        onUp = { innerFocus.request(backRequester) },
+                        onDown = { if (hasItems) mediaFocus.requestBlock(BLOCK_CONTENT) },
+                        trailingFocus = if (folderToggleVisible) includeRequester else null,
+                    )
+                }
+                if (folderToggleVisible) {
+                    if (sortChipsVisible) Spacer(Modifier.width(TvDimen.SpaceXs))
+                    IncludeSubfoldersChip(
+                        includeSubfolders = includeSubfolders,
+                        requester = includeRequester,
+                        onToggle = {
+                            lastIndex = 0
+                            focusedId = null
+                            SettingsStore.toggleFolderPlaybackIncludeSubfolders()
+                        },
+                        leadingFocus = if (sortChipsVisible) sortRequesters[2] else null,
+                        trailingFocus = if (includeSubfolders) folderOrderRequester else null,
+                        onUp = { innerFocus.request(backRequester) },
+                        onDown = if (hasItems) ({ mediaFocus.requestBlock(BLOCK_CONTENT) }) else null,
+                    )
+                    if (includeSubfolders) {
+                        Spacer(Modifier.width(TvDimen.SpaceXs))
+                        FolderOrderChip(
+                            folderOrder = folderOrder,
+                            requester = folderOrderRequester,
+                            onToggle = {
+                                lastIndex = 0
+                                focusedId = null
+                                SettingsStore.toggleFolderOrder()
+                            },
+                            leadingFocus = includeRequester,
+                            trailingFocus = folderOrderEditRequester,
+                            onUp = { innerFocus.request(backRequester) },
+                            onDown = if (hasItems) ({ mediaFocus.requestBlock(BLOCK_CONTENT) }) else null,
+                        )
+                        Spacer(Modifier.width(TvDimen.SpaceXs))
+                        FolderOrderEditChip(
+                            requester = folderOrderEditRequester,
+                            onClick = { folderOrderEditorOpen = true },
+                            leadingFocus = folderOrderRequester,
+                            onUp = { innerFocus.request(backRequester) },
+                            onDown = if (hasItems) ({ mediaFocus.requestBlock(BLOCK_CONTENT) }) else null,
+                        )
+                    }
+                }
+            }
+        }
+        if (preparingPlayback || playbackNotice != null) {
+            val notice = if (preparingPlayback) "正在整理子文件夹里的照片…" else playbackNotice.orEmpty()
+            Text(
+                text = notice,
+                color = if (preparingPlayback) TvColor.TextSecondary else TvColor.Warn,
+                fontSize = TvType.Caption,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = TvDimen.ScreenPadding, vertical = TvDimen.SpaceXs),
+            )
+        }
         if (mediaState.error != null) {
             LibraryRetryNotice(
                 message = mediaState.error,
@@ -1579,45 +1945,87 @@ private fun RemoteMediaDetailPane(
             }
 
             else -> MediaGrid(
-                items = readyItems,
+                items = displayItems,
                 columns = columns,
-                groupByYear = remember(readyItems) { readyItems.any { it.dateTaken.year != readyItems.first().dateTaken.year } },
+                groupByYear = remember(displayItems, sortOrder) {
+                    val orderedByDateDesc = sortOrder == null ||
+                        (sortOrder.key == SortKey.DATE_TAKEN && sortOrder.direction == SortDirection.DESC)
+                    orderedByDateDesc && displayItems.isNotEmpty() &&
+                        displayItems.any { it.dateTaken.year != displayItems.first().dateTaken.year }
+                },
                 gridState = gridState,
                 focusRequest = mediaFocus,
                 focusedIndex = focusedIndex,
                 onFocused = {
                     lastIndex = it
-                    focusedId = readyItems[it].id
+                    focusedId = displayItems[it].id
                 },
                 onFirstRowUp = {
-                    innerFocus.request(when {
-                        mediaState.error != null -> retryRequester
-                        playAction != null -> playRequester
-                        else -> backRequester
-                    })
+                    if (sortBarVisible) {
+                        runCatching { sortRequesters[0].requestFocus() }
+                        Unit
+                    } else if (folderToggleVisible) {
+                        runCatching { includeRequester.requestFocus() }
+                        Unit
+                    } else {
+                        innerFocus.request(when {
+                            mediaState.error != null -> retryRequester
+                            playAvailable -> playRequester
+                            else -> backRequester
+                        })
+                    }
                 },
                 onClick = { index, item ->
                     lastIndex = index
                     focusedId = item.id
-                    openMedia(item, readyItems, contextTitle, { items, index, context ->
+                    SettingsStore.setWatchAnchor(anchorKey, item.id, WatchAnchorSource.GRID)
+                    openMedia(item, displayItems, contextTitle, { items, index, context ->
                         if (onOpenCollectionViewer == null) onOpenPhoto(items, index, context)
-                        else onOpenCollectionViewer(ViewerRequest(items, index, context, slideshowKey = slideshowKey))
+                        else onOpenCollectionViewer(
+                            ViewerRequest(items, index, context, slideshowKey = slideshowKey, anchorKey = anchorKey),
+                        )
                     }, onOpenVideo)
                 },
+                showScrollbar = showScrollbar,
             )
         }
     }
-    if (slideshowSettingsOpen && playAction != null) {
+    if (slideshowSettingsOpen && playAvailable) {
         SlideshowSettingsOverlay(
             collectionTitle = title,
             slideshowKey = slideshowKey,
+            includeSubfolders = if (folderView) includeSubfolders else null,
+            onToggleIncludeSubfolders = if (folderView) {
+                { SettingsStore.toggleFolderPlaybackIncludeSubfolders() }
+            } else {
+                null
+            },
+            onOpenFolderOrderEditor = if (folderView) {
+                {
+                    slideshowSettingsOpen = false
+                    folderOrderEditorOpen = true
+                }
+            } else {
+                null
+            },
             onClose = {
                 slideshowSettingsOpen = false
                 innerFocus.request(slideshowSettingsRequester)
             },
             onPlay = {
                 slideshowSettingsOpen = false
-                playAction(PlaybackReturn.SETTINGS)
+                startPlayback(PlaybackReturn.SETTINGS)
+            },
+        )
+    }
+    if (folderOrderEditorOpen && folderView) {
+        FolderOrderEditorOverlay(
+            folderTitle = title,
+            parentFolderId = requestId,
+            folders = folderAlbums,
+            onClose = {
+                folderOrderEditorOpen = false
+                innerFocus.request(folderOrderEditRequester)
             },
         )
     }
@@ -1686,6 +2094,8 @@ internal fun MediaGrid(
     /** 多张照片跨年份时，在网格中插入「YYYY 年」分隔行，方便按年份浏览。 */
     groupByYear: Boolean = false,
     onClick: (index: Int, item: MediaItem) -> Unit,
+    /** 是否显示右侧滚动条（仅浏览页开启；电视端只作位置指示，不取焦点）。 */
+    showScrollbar: Boolean = false,
 ) {
     val gridBottomInset = with(LocalDensity.current) { 56.dp.roundToPx() }
 
@@ -1716,6 +2126,10 @@ internal fun MediaGrid(
         val contentWidth = maxWidth - TvDimen.ScreenPadding * 2 - TvDimen.SpaceS * (columns - 1)
         val cardWidth = (contentWidth / columns).value.toInt().coerceAtLeast(1)
         val cardHeight = (cardWidth * MEDIA_CELL_HEIGHT_RATIO).roundToInt().coerceAtLeast(1)
+        val rowMap = remember(entries, columns, groupByYear) {
+            if (groupByYear) buildGridRowMap(entries.map { it.year != null }, columns) else null
+        }
+        Box(Modifier.fillMaxSize()) {
         LazyVerticalGrid(
             state = gridState,
             columns = GridCells.Fixed(columns),
@@ -1755,7 +2169,80 @@ internal fun MediaGrid(
                 }
             }
         }
+        if (showScrollbar && items.isNotEmpty()) {
+            val rowHeight = cardHeight.dp + TvDimen.SpaceS
+            if (rowMap != null) {
+                GridScrollbar(
+                    gridState = gridState,
+                    totalRows = rowMap.rowCount,
+                    rowHeight = rowHeight,
+                    totalItemCount = items.size,
+                    rowFirstGridIndex = { row -> rowMap.rowStarts.getOrElse(row) { 0 } },
+                    gridIndexToRow = { gridIndex ->
+                        rowMap.lazyToRow.getOrElse(gridIndex) { (rowMap.rowCount - 1).coerceAtLeast(0) }
+                    },
+                    itemIndexAtRow = { row -> rowMap.itemIndexAtRow.getOrElse(row) { items.size } },
+                    modifier = Modifier.matchParentSize(),
+                )
+            } else {
+                val rowCount = (items.size + columns - 1) / columns
+                GridScrollbar(
+                    gridState = gridState,
+                    totalRows = rowCount,
+                    rowHeight = rowHeight,
+                    totalItemCount = items.size,
+                    rowFirstGridIndex = { row ->
+                        (row * columns).coerceIn(0, (items.size - 1).coerceAtLeast(0))
+                    },
+                    gridIndexToRow = { gridIndex ->
+                        (gridIndex / columns).coerceIn(0, (rowCount - 1).coerceAtLeast(0))
+                    },
+                    itemIndexAtRow = { row -> (row * columns).coerceIn(0, items.size) },
+                    modifier = Modifier.matchParentSize(),
+                )
+            }
+        }
+        }
     }
+}
+
+private class GridRowMap(
+    val rowCount: Int,
+    val rowStarts: IntArray,
+    val lazyToRow: IntArray,
+    val itemIndexAtRow: IntArray,
+)
+
+/** 折叠「年份标题独占一行 + 媒体按列成行」的视觉行映射，只用行号定位，不测量单项高度。 */
+private fun buildGridRowMap(isHeader: List<Boolean>, columns: Int): GridRowMap {
+    val rowStarts = ArrayList<Int>()
+    val lazyToRow = IntArray(isHeader.size)
+    val itemIndexAtRow = ArrayList<Int>()
+    var gridIndex = 0
+    var mediaIndex = 0
+    val safeColumns = columns.coerceAtLeast(1)
+    while (gridIndex < isHeader.size) {
+        val row = rowStarts.size
+        rowStarts += gridIndex
+        itemIndexAtRow += mediaIndex
+        if (isHeader[gridIndex]) {
+            lazyToRow[gridIndex] = row
+            gridIndex += 1
+        } else {
+            val end = minOf(gridIndex + safeColumns, isHeader.size)
+            while (gridIndex < end && !isHeader[gridIndex]) {
+                lazyToRow[gridIndex] = row
+                gridIndex += 1
+                mediaIndex += 1
+            }
+        }
+    }
+    return GridRowMap(
+        rowCount = rowStarts.size,
+        rowStarts = rowStarts.toIntArray(),
+        lazyToRow = lazyToRow,
+        itemIndexAtRow = itemIndexAtRow.toIntArray(),
+    )
 }
 
 // ============================== 小工具（放文件底部） ==============================
@@ -1946,8 +2433,20 @@ private fun LibrarySectionBar(
     onSelect: (LibraryTab) -> Unit,
     onDown: () -> Unit,
     onCycleColumns: () -> Unit,
+    sortOrder: SortOrder? = null,
+    onSelectSortKey: (SortKey) -> Unit = {},
+    onToggleSortDirection: () -> Unit = {},
 ) {
     val columnsRequester = remember { FocusRequester() }
+    val sortRequesters = remember { List(3) { FocusRequester() } }
+    val sortTrailing = if (columns != null) columnsRequester else null
+    val lastTabRight = if (sortOrder != null) {
+        sortRequesters[0]
+    } else if (columns != null) {
+        columnsRequester
+    } else {
+        FocusRequester.Cancel
+    }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = TvDimen.ScreenPadding, vertical = TvDimen.SpaceXs),
         horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceS),
@@ -1969,8 +2468,7 @@ private fun LibrarySectionBar(
                 modifier = Modifier.heightIn(min = TvDimen.CinemaHeaderHeight)
                     .focusProperties {
                         left = requesters.getOrNull(index - 1) ?: FocusRequester.Cancel
-                        right = requesters.getOrNull(index + 1)
-                            ?: if (columns != null) columnsRequester else FocusRequester.Cancel
+                        right = requesters.getOrNull(index + 1) ?: lastTabRight
                     }
                     .semantics {
                         role = Role.Tab
@@ -1997,14 +2495,27 @@ private fun LibrarySectionBar(
                 )
             }
         }
-        if (columns != null) {
+        if (sortOrder != null) {
             Spacer(Modifier.weight(1f))
+            SortOrderChips(
+                sortOrder = sortOrder,
+                requesters = sortRequesters,
+                onSelectKey = onSelectSortKey,
+                onToggleDirection = onToggleSortDirection,
+                leadingFocus = requesters.lastOrNull(),
+                trailingFocus = sortTrailing,
+                onUp = onUp,
+                onDown = onDown,
+            )
+        }
+        if (columns != null) {
+            if (sortOrder == null) Spacer(Modifier.weight(1f))
             DetailAction(
                 label = "$columns 列",
                 focusRequester = columnsRequester,
                 modifier = Modifier
                     .focusProperties {
-                        left = requesters.last()
+                        left = if (sortOrder != null) sortRequesters[2] else requesters.last()
                         right = FocusRequester.Cancel
                     }
                     .verticalNav(onUp = onUp, onDown = onDown)

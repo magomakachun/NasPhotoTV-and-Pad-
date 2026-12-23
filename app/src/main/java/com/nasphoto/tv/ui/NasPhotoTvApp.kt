@@ -6,14 +6,21 @@
 package com.nasphoto.tv.ui
 
 import android.view.View
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -27,8 +34,11 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
 import com.nasphoto.tv.data.AppContextHolder
 import com.nasphoto.tv.data.AppUpdateController
 import com.nasphoto.tv.data.displayPhotos
@@ -36,8 +46,10 @@ import com.nasphoto.tv.data.mediaIdentityKey
 import com.nasphoto.tv.data.FavoritesStore
 import com.nasphoto.tv.data.FnOsMediaRepository
 import com.nasphoto.tv.data.MediaCache
+import com.nasphoto.tv.data.NasDiag
 import com.nasphoto.tv.data.PhonePhotoNasBackup
 import com.nasphoto.tv.data.SettingsStore
+import com.nasphoto.tv.data.WatchAnchorSource
 import com.nasphoto.tv.data.localMediaOwnerKey
 import com.nasphoto.tv.data.fn.FnOsStats
 import com.nasphoto.tv.data.fn.FnOsTransport
@@ -63,6 +75,7 @@ import com.nasphoto.tv.ui.settings.TextEntryOverlay
 import com.nasphoto.tv.ui.theme.NasPhotoTvTheme
 import com.nasphoto.tv.ui.theme.ProvideTvStage
 import com.nasphoto.tv.ui.theme.TvColor
+import com.nasphoto.tv.ui.theme.TvType
 import com.nasphoto.tv.ui.transfer.PhonePhotoScreen
 import com.nasphoto.tv.ui.video.VideoPlayerScreen
 import com.nasphoto.tv.ui.viewer.PhotoViewerScreen
@@ -117,6 +130,38 @@ fun NasPhotoTvApp() {
         // 账号开启两步验证时，首屏登录只走到「半程」，这里保存等待输入动态码的状态
         var startupTwoFactor by remember(identityKey) {
             mutableStateOf<StartupTwoFactor?>(null)
+        }
+
+        // 根页面返回：需要「再按一次退出」二次确认；内层页面各自有 BackHandler 时优先生效（组合顺序靠后）。
+        val hostActivity = LocalContext.current as? android.app.Activity
+        var rootExitArmedAt by remember { mutableStateOf(0L) }
+        var rootExitHint by remember { mutableStateOf(false) }
+        val atRootPage = route == AppRoute.Library && viewer == null && player == null &&
+            !screensaverVisible && startupTwoFactor == null
+        LaunchedEffect(atRootPage, route, viewer, player) {
+            if (!atRootPage) {
+                rootExitHint = false
+                rootExitArmedAt = 0L
+            }
+        }
+        LaunchedEffect(rootExitHint) {
+            if (rootExitHint) {
+                delay(DoubleBackExitWindowMs)
+                rootExitHint = false
+                rootExitArmedAt = 0L
+            }
+        }
+        BackHandler(enabled = atRootPage) {
+            lastInteractionMs = System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            if (rootExitArmedAt > 0L && now - rootExitArmedAt <= DoubleBackExitWindowMs) {
+                rootExitHint = false
+                rootExitArmedAt = 0L
+                hostActivity?.finish()
+            } else {
+                rootExitArmedAt = now
+                rootExitHint = true
+            }
         }
         // 看图/播放/设置都走 AnimatedContent 换内容，库页会被移出组合：
         // 用 SaveableStateHolder 保住 Tab、年/月层级和滚动位置，BACK 才能回到原处。
@@ -396,8 +441,16 @@ fun NasPhotoTvApp() {
         }
 
         // 客厅照片严格来自当前账号明确授权的相册；空、失效、切账号均不回退。
-        val familyReviewPhotos = remember(currentLibrary?.albums, currentLibrary?.mediaByAlbum, validDisplayAlbumIds) {
-            displayPhotos(currentLibrary?.albums.orEmpty(), currentLibrary?.mediaByAlbum.orEmpty(), validDisplayAlbumIds)
+        val playbackSortOrder = SettingsStore.gallerySortOrder
+        val familyReviewPhotos = remember(
+            currentLibrary?.albums, currentLibrary?.mediaByAlbum, validDisplayAlbumIds, playbackSortOrder,
+        ) {
+            displayPhotos(
+                currentLibrary?.albums.orEmpty(),
+                currentLibrary?.mediaByAlbum.orEmpty(),
+                validDisplayAlbumIds,
+                playbackSortOrder,
+            )
         }
         val familyReviewPhotoIds = remember(familyReviewPhotos) { familyReviewPhotos.map { it.id }.toSet() }
         val completedDisplayLoad = displayAlbumResult?.takeIf {
@@ -412,11 +465,14 @@ fun NasPhotoTvApp() {
         } else null
         val scopedSaverPhotos = if (screensaverSettings.photoSource == ScreensaverSettings.PhotoSource.ALBUM) {
             val selectedId = screensaverSettings.albumId
-            remember(currentLibrary?.albums, currentLibrary?.mediaByAlbum, validDisplayAlbumIds, selectedId) {
+            remember(
+                currentLibrary?.albums, currentLibrary?.mediaByAlbum, validDisplayAlbumIds, selectedId, playbackSortOrder,
+            ) {
                 displayPhotos(
                     currentLibrary?.albums.orEmpty(),
                     currentLibrary?.mediaByAlbum.orEmpty(),
                     validDisplayAlbumIds.intersect(setOf(selectedId)),
+                    playbackSortOrder,
                 )
             }
         } else {
@@ -425,6 +481,14 @@ fun NasPhotoTvApp() {
 
         val activeViewer = viewer?.takeIf { request ->
             !request.requiresDisplayAuthorization || request.items.all { it.id in familyReviewPhotoIds }
+        }
+        LaunchedEffect(activeViewer) {
+            val itemId = activeViewer?.let { it.items.getOrNull(it.initialIndex)?.id } ?: "<none>"
+            NasDiag.log(
+                "UI",
+                "VIEWER active=${activeViewer != null} itemId=$itemId count=${activeViewer?.items?.size ?: 0} " +
+                    "slideshow=${activeViewer?.startSlideshow ?: false}",
+            )
         }
         LaunchedEffect(viewer, activeViewer) {
             if (activeViewer == null) viewer = null
@@ -443,10 +507,19 @@ fun NasPhotoTvApp() {
         val photoPool = if (screensaverSettings.photoSource == ScreensaverSettings.PhotoSource.PEOPLE)
             scopedSaverPhotos.filter { it.id in peopleIds } else scopedSaverPhotos
         val saverPhotos = if (screensaverSettings.needsPhotoPool) photoPool else emptyList()
+        // 屏保范围提示：避免用户误以为在播全部照片（与放映界面共用同一套范围文案）。
+        val saverScopeLabel = when (screensaverSettings.photoSource) {
+            ScreensaverSettings.PhotoSource.ALBUM ->
+                "屏保范围：相册 ${screensaverSettings.albumName.ifBlank { "已选相册" }}"
+            ScreensaverSettings.PhotoSource.PEOPLE -> "屏保范围：人物"
+            ScreensaverSettings.PhotoSource.RECENT -> "屏保范围：已授权相册"
+            ScreensaverSettings.PhotoSource.RANDOM -> "屏保范围：随机 · 已授权相册"
+        }
 
         // 任何设置变更立即落盘（含外观模式、在线更新偏好）
         val appearance = SettingsStore.appearance
-        LaunchedEffect(screensaverSettings, playbackSettings, updateSettings, nas, appearance) {
+        val showFullDate = SettingsStore.showFullDate
+        LaunchedEffect(screensaverSettings, playbackSettings, updateSettings, nas, appearance, showFullDate) {
             SettingsStore.persist()
         }
 
@@ -518,7 +591,17 @@ fun NasPhotoTvApp() {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .onPreviewKeyEvent { handleKey(it.nativeKeyEvent) },
+                    .onPreviewKeyEvent { handleKey(it.nativeKeyEvent) }
+                    // 触控追加：只用 Initial pass 记录交互时间（不消费事件），避免触摸操作被空闲计时误判进入屏保。
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent(PointerEventPass.Initial)
+                                val now = System.currentTimeMillis()
+                                if (now - lastInteractionMs > 300L) lastInteractionMs = now
+                            }
+                        }
+                    },
             ) {
                 AnimatedContent(
                     targetState = AppContent(identityKey, route, activeViewer, player),
@@ -557,7 +640,16 @@ fun NasPhotoTvApp() {
                                 contextTitle = v.contextTitle,
                                 startSlideshow = v.startSlideshow,
                                 slideshowProfile = SettingsStore.albumSlideshow(v.slideshowKey),
+                                scopeLabel = v.scopeLabel,
                                 onClose = { viewer = null },
+                                onPositionChanged = { _, itemId ->
+                                    // 统一"最后观看锚点"：放映换张 / 总进度跳转写 SLIDESHOW；网格点开后的查看写 GRID。
+                                    // 读取只认 itemId，来源仅用于诊断。
+                                    v.anchorKey?.let { key ->
+                                        val source = if (v.startSlideshow) WatchAnchorSource.SLIDESHOW else WatchAnchorSource.GRID
+                                        SettingsStore.setWatchAnchor(key, itemId, source)
+                                    }
+                                },
                                 onOpenVideo = { item, list ->
                                     viewer = null
                                     player = PlayerRequest(
@@ -637,6 +729,22 @@ fun NasPhotoTvApp() {
                                         if (state.library.isOnline) albumRetries.value += 1 else refreshToken += 1
                                     },
                                     onLoadAlbumPages = ::loadReadableAlbum,
+                                    onLoadFolderSubtreeMedia = { albumId ->
+                                        try {
+                                            if (albumId.startsWith("folder:")) {
+                                                repository?.getFolderSubtreeMedia(albumId.removePrefix("folder:"))
+                                                    ?.mapKeys { (key, _) ->
+                                                        if (key.startsWith("folder:")) key else "folder:$key"
+                                                    }
+                                            } else {
+                                                null
+                                            }
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                    },
                                     onOpenDisplayAlbums = {
                                         openDisplayAlbumsFromLibrary = true
                                         route = AppRoute.Settings
@@ -783,6 +891,19 @@ fun NasPhotoTvApp() {
                 }
             }
 
+                if (rootExitHint) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 48.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(TvColor.Stage.copy(alpha = 0.92f))
+                            .padding(horizontal = 24.dp, vertical = 12.dp),
+                    ) {
+                        Text("再按一次返回退出", color = TvColor.TextPrimary, fontSize = TvType.Caption)
+                    }
+                }
+
                 // 屏保是覆盖层而非替换：下层页面保持组合，退出后焦点与滚动位置原样回来。
                 // 固定暗场：夜间客厅里的白色屏保既眩光又烧屏，两套外观下都保持深色。
                 if (screensaverVisible) {
@@ -795,6 +916,7 @@ fun NasPhotoTvApp() {
                                 lastInteractionMs = System.currentTimeMillis()
                             },
                             modifier = Modifier.fillMaxSize(),
+                            scopeLabel = saverScopeLabel,
                         )
                     }
                 }
@@ -802,6 +924,9 @@ fun NasPhotoTvApp() {
         }
     }
 }
+
+/** 根页面「再按一次退出」二次确认窗口。 */
+private const val DoubleBackExitWindowMs = 2500L
 
 private fun connectingLibrary(nas: NasConnection) = LibraryState(
     connectionName = nas.name.ifBlank { "Home-NAS" },

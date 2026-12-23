@@ -47,6 +47,8 @@ interface MediaRepository {
 
     /** 某个磁盘目录下的全部媒体（按拍摄时间倒序）。 */
     suspend fun getFolderMedia(folderId: String, limit: Int = Int.MAX_VALUE): List<MediaItem> = emptyList()
+    suspend fun getFolderSubtreeMedia(folderId: String, limit: Int = Int.MAX_VALUE): Map<String, List<MediaItem>> =
+        mapOf(folderId to getFolderMedia(folderId, limit))
 
     /** 搜索媒体（按标题/日期） */
     suspend fun search(query: String): List<MediaItem>

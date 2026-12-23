@@ -71,53 +71,61 @@ class FnOsAlbumsTest {
     }
 
     @Test
-    fun missingMediaTotalUsesAlbumCountToDetectAnEarlyEmptyPage() = runBlocking<Unit> {
-        var fixed = false
+    fun mediaShortLastPageFinishesWithoutTotalAndIsCached() = runBlocking<Unit> {
+        var requests = 0
         val albums = albums { path, offset ->
             if (path == OWN) {
                 val row = JSONObject().put("albumId", 1).put("photoCount", 2)
                 JSONObject().put("list", JSONArray().put(row)).put("total", 1)
-            } else when {
-                offset == 0 -> mediaPage(listOf(1))
-                offset == 1 && fixed -> mediaPage(listOf(2))
-                else -> mediaPage(emptyList())
+            } else {
+                requests++
+                assertEquals(0, offset)
+                mediaPage(listOf(1, 2))
             }
         }
         albums.loadAlbums(AlbumSource.OWN)
-        assertTrue(failure { albums.loadMedia("1", fresh = true) } is IllegalStateException)
-        assertNull(albums.findMedia("1"))
-        fixed = true
-        val items = albums.loadMedia("1", fresh = false, resume = true)
+        val items = albums.loadMedia("1", fresh = false)
         assertEquals(listOf("1", "2"), items.map { it.id })
+        assertEquals(1, requests)
         assertSame(items, albums.loadMedia("1", fresh = false, resume = true))
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun mediaFullPagesWithNullTotalFinishOnEmptyPage() = runBlocking<Unit> {
+        val offsets = mutableListOf<Int>()
+        val albums = albums { _, offset ->
+            offsets += offset
+            if (offset == 0) mediaPage((1..500).toList()) else mediaPage(emptyList())
+        }
+        val items = albums.loadMedia("1", fresh = true)
+        assertEquals(500, items.size)
+        assertEquals(listOf(0, 500), offsets)
     }
 
     @Test
     fun partialDirectoryStillGuardsAgainstTruncatedAlbums() = runBlocking<Unit> {
-        for (reported in listOf(null, 1)) {
-            var fixed = false
-            val albums = albums { path, offset ->
-                when {
-                    path == SHARED && offset == 0 -> {
-                        val row = JSONObject().put("albumId", 1).put("photoCount", 2)
-                        JSONObject().put("list", JSONArray().put(row)).put("total", 3)
-                    }
-                    path == SHARED -> throw IOException("offline")
-                    fixed -> mediaPage(listOf(1, 2)).put("total", 2)
-                    offset == 0 -> mediaPage(listOf(1)).put("total", reported)
-                    else -> mediaPage(emptyList())
+        var fixed = false
+        val albums = albums { path, offset ->
+            when {
+                path == SHARED && offset == 0 -> {
+                    val row = JSONObject().put("albumId", 1).put("photoCount", 2)
+                    JSONObject().put("list", JSONArray().put(row)).put("total", 3)
                 }
+                path == SHARED -> throw IOException("offline")
+                fixed -> mediaPage(listOf(1, 2)).put("total", 2)
+                else -> JSONObject()
             }
-            var published = false
-            assertTrue(failure {
-                albums.loadAlbums(AlbumSource.SHARED) { published = it.single().itemCount == 2 }
-            } is IOException)
-            assertTrue(published)
-            assertTrue(failure { albums.loadMedia("1", true) } is IllegalStateException)
-            assertNull(albums.findMedia("1"))
-            fixed = true
-            assertEquals(2, albums.loadMedia("1", false).size)
         }
+        var published = false
+        assertTrue(failure {
+            albums.loadAlbums(AlbumSource.SHARED) { published = it.single().itemCount == 2 }
+        } is IOException)
+        assertTrue(published)
+        assertTrue(failure { albums.loadMedia("1", true) } is IllegalStateException)
+        assertNull(albums.findMedia("1"))
+        fixed = true
+        assertEquals(2, albums.loadMedia("1", false).size)
     }
 
     @Test
@@ -143,27 +151,16 @@ class FnOsAlbumsTest {
     }
 
     @Test
-    fun repeatedAndPrematureEmptyPagesFailWithoutCommittingPhotosAndCanResume() = runBlocking<Unit> {
-        for (brokenPage in listOf(mediaPage(listOf(1, 2)), mediaPage(emptyList()))) {
-            var broken = true
+    fun shortLastPageFinishesEvenIfTotalIsMissingOrDifferent() = runBlocking<Unit> {
+        for (total in listOf(null, 4)) {
             val offsets = mutableListOf<Int>()
             val albums = albums { _, offset ->
                 offsets += offset
-                when {
-                    offset == 0 -> mediaPage(listOf(1, 2)).put("total", 4)
-                    broken -> brokenPage
-                    offset == 2 -> mediaPage(listOf(2, 3))
-                    offset == 4 -> mediaPage(listOf(4))
-                    else -> error("offset $offset")
-                }
+                mediaPage(listOf(1, 2)).also { page -> if (total != null) page.put("total", total) }
             }
-            assertTrue(failure { albums.loadMedia("10", fresh = true) } is IllegalStateException)
-            assertNull(albums.findMedia("1"))
-            assertEquals(listOf(0, 2), offsets)
-            broken = false
-            val complete = albums.loadMedia("10", fresh = true, resume = true)
-            assertEquals(listOf("1", "2", "3", "4"), complete.map { it.id })
-            assertEquals(listOf(0, 2, 2, 4), offsets)
+            val items = albums.loadMedia("10", fresh = true)
+            assertEquals(listOf("1", "2"), items.map { it.id })
+            assertEquals(listOf(0), offsets)
         }
     }
 
@@ -173,15 +170,17 @@ class FnOsAlbumsTest {
         val offsets = mutableListOf<Int>()
         val albums = albums { _, offset ->
             offsets += offset
-            if (valid) mediaPage(listOf(5)).put("total", 1)
-            else if (offset == 0) mediaPage(listOf(1))
-            else throw IOException("offline")
+            when {
+                valid -> mediaPage(listOf(5)).put("total", 1)
+                offset == 0 -> mediaPage((1..500).toList())
+                else -> throw IOException("offline")
+            }
         }
         assertTrue(failure { albums.loadMedia("1", fresh = false) } is IOException)
         assertNull(albums.findMedia("1"))
         valid = true
         assertEquals("5", albums.loadMedia("1", fresh = false).single().id)
-        assertEquals(listOf(0, 1, 0), offsets)
+        assertEquals(listOf(0, 500, 0), offsets)
     }
 
     @Test
@@ -191,15 +190,15 @@ class FnOsAlbumsTest {
         val albums = albums { _, offset ->
             offsets += offset
             if (revoked) throw FnOsException("拒绝访问", httpStatus = 403)
-            if (offset == 0) mediaPage(listOf(1)) else throw IOException("offline")
+            if (offset == 0) mediaPage((1..500).toList()) else throw IOException("offline")
         }
         val visible = mutableListOf<Int>()
         assertTrue(failure { albums.loadMedia("1", true) { visible += it.size } } is IOException)
         revoked = true
         assertTrue(failure { albums.loadMedia("1", true, resume = true) { visible += it.size } } is FnOsException)
-        assertEquals(listOf(1, 0), visible)
+        assertEquals(listOf(500, 0), visible)
         assertTrue(failure { albums.loadMedia("1", true, resume = true) } is FnOsException)
-        assertEquals(listOf(0, 1, 1, 0), offsets)
+        assertEquals(listOf(0, 500, 500, 0), offsets)
     }
 
     @Test
@@ -238,22 +237,65 @@ class FnOsAlbumsTest {
     }
 
     @Test
-    fun unboundedUnknownTotalStopsWithoutPretendingToFinishAndCanContinue() = runBlocking<Unit> {
-        var exhausted = false
+    fun unknownTotalFullPagesContinueUntilEmptyPage() = runBlocking<Unit> {
         var requests = 0
         val albums = albums { _, offset ->
-            check(++requests < 10_000) { "pagination did not stop" }
-            if (exhausted) mediaPage(emptyList()) else mediaPage(listOf(offset + 1))
+            requests++
+            check(requests < 100) { "pagination did not stop" }
+            if (offset >= 1000) mediaPage(emptyList()) else mediaPage((offset until offset + 500).map { it + 1 })
         }
-        assertTrue(failure { albums.loadMedia("42", true) } is IllegalStateException)
-        val batch = requests
-        assertTrue(batch in 2..9_998)
-        assertNull(albums.findMedia("1"))
-        exhausted = true
-        val resumed = albums.loadMedia("42", fresh = true, resume = true)
-        assertEquals(batch + 1, requests)
-        assertEquals(batch, resumed.size)
-        assertEquals(batch.toString(), resumed.last().id)
+        val items = albums.loadMedia("42", fresh = true)
+        assertEquals(1000, items.size)
+        assertEquals("1000", items.last().id)
+        assertEquals(3, requests)
+    }
+
+    @Test
+    fun mediaCompletionRulesTreatShortPageEmptyPageAndAlwaysNullTotalAsDone() = runBlocking<Unit> {
+        // 1) 末页条数 < 500：即使 total 缺失也直接判读完。
+        run {
+            val offsets = mutableListOf<Int>()
+            val albums = albums { _, offset ->
+                offsets += offset
+                if (offset == 0) mediaPage((1..500).toList()) else mediaPage((501..623).toList())
+            }
+            val items = albums.loadMedia("short", fresh = true)
+            assertEquals(623, items.size)
+            assertEquals(listOf(0, 500), offsets)
+        }
+
+        // 2) 空页：满页后返回空页立即读完（total 缺失/null 不影响）。
+        run {
+            val offsets = mutableListOf<Int>()
+            val albums = albums { _, offset ->
+                offsets += offset
+                if (offset == 0) {
+                    mediaPage((1..500).toList()).put("total", JSONObject.NULL)
+                } else {
+                    mediaPage(emptyList()).put("total", JSONObject.NULL)
+                }
+            }
+            val items = albums.loadMedia("empty", fresh = true)
+            assertEquals(500, items.size)
+            assertEquals(listOf(0, 500), offsets)
+        }
+
+        // 3) total 恒为 null：不得判「未读完」，按末页 <500 结束。
+        run {
+            val offsets = mutableListOf<Int>()
+            val albums = albums { _, offset ->
+                offsets += offset
+                val ids = when (offset) {
+                    0 -> (1..500).toList()
+                    500 -> (501..1000).toList()
+                    else -> (1001..1050).toList()
+                }
+                mediaPage(ids).put("total", JSONObject.NULL)
+            }
+            val items = albums.loadMedia("null-total", fresh = true)
+            assertEquals(1050, items.size)
+            assertEquals(listOf(0, 500, 1000), offsets)
+        }
     }
 
     private fun albums(get: suspend (String, Int) -> JSONObject) = FnOsAlbums(

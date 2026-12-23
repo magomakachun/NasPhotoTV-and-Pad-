@@ -48,6 +48,24 @@ data class MediaItem(
     val location: PhotoLocation? = null,
     /** NAS 未提供可靠的时分秒时保留空值。 */
     val captureTime: LocalTime? = null,
+    /** 原始拍摄时间字符串（EXIF 拍摄时间 / dateTime / photoDateTime）；仅用于信息面板取值优先级。 */
+    val shotAtRaw: String = "",
+    /** 文件修改时间原始字符串（fnOS mtime）；仅用于信息面板与拍摄时间兜底。 */
+    val modifyTimeRaw: String = "",
+    /** 相机厂商（EXIF make） */
+    val cameraMake: String = "",
+    /** 相机型号（EXIF model） */
+    val cameraModel: String = "",
+    /** 镜头（EXIF lensModel / lens） */
+    val lensModel: String = "",
+    /** 焦距（EXIF focalLength） */
+    val focalLength: String = "",
+    /** 光圈（EXIF fNumber） */
+    val aperture: String = "",
+    /** 快门（EXIF exposureTime） */
+    val shutterSpeed: String = "",
+    /** ISO（EXIF iso） */
+    val iso: String = "",
 )
 
 data class PhotoLocation(

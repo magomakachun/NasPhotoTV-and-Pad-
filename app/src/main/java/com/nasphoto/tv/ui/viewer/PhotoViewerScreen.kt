@@ -13,7 +13,9 @@ import com.nasphoto.tv.data.SlideshowProfile
 import com.nasphoto.tv.data.SlideshowProfile.Frame
 import com.nasphoto.tv.data.model.ScreensaverSettings.SlideshowTransition
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -22,14 +24,18 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -54,10 +60,12 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,6 +80,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -80,12 +91,14 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -98,6 +111,7 @@ import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.data.model.isPanoramaPhoto
 import com.nasphoto.tv.data.model.pixelSize
+import com.nasphoto.tv.ui.common.FocusCard
 import com.nasphoto.tv.ui.common.LivePhotoVideo
 import com.nasphoto.tv.ui.common.MediaImage
 import com.nasphoto.tv.ui.common.MediaPlaceholder
@@ -106,9 +120,12 @@ import com.nasphoto.tv.ui.theme.NasPhotoTvTheme
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvType
+import com.nasphoto.tv.ui.theme.tvFocusRing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.LocalDate
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** 控制栏无操作自动隐藏时长 */
 private const val ChromeAutoHideMs = 3000L
@@ -198,6 +215,10 @@ fun PhotoViewerScreen(
     modifier: Modifier = Modifier,
     startSlideshow: Boolean = false,
     slideshowProfile: SlideshowProfile? = null,
+    /** 放映范围提示（例：「文件夹 假期 (含子文件夹)」）；进入放映后短暂显示。 */
+    scopeLabel: String = "",
+    /** 当前看到第几张发生变化（含首次进入）；用于按相册/文件夹记住放映位置。 */
+    onPositionChanged: (index: Int, itemId: String) -> Unit = { _, _ -> },
 ) {
     // ---- 空列表直接退出（不能崩） ----
     LaunchedEffect(items.isEmpty()) {
@@ -217,8 +238,25 @@ fun PhotoViewerScreen(
     val imageFocus = remember { FocusRequester() }
     val tabFocus = remember { FocusRequester() }
 
+    // 放映范围提示：开头显示 8 秒后自动淡出，避免用户误以为在播全部。
+    var scopeHintVisible by remember(scopeLabel) { mutableStateOf(scopeLabel.isNotBlank()) }
+    LaunchedEffect(scopeLabel) {
+        scopeHintVisible = scopeLabel.isNotBlank()
+        if (scopeLabel.isNotBlank()) {
+            delay(8000)
+            scopeHintVisible = false
+        }
+    }
+
     val currentOnClose by rememberUpdatedState(onClose)
     val currentOnOpenVideo by rememberUpdatedState(onOpenVideo)
+    val currentOnPositionChanged by rememberUpdatedState(onPositionChanged)
+
+    // 每次换张（或条目刷新导致当前项变化）都回写当前索引；复用 state.index，不另存副本。
+    LaunchedEffect(state.index, state.current?.id) {
+        val item = state.current ?: return@LaunchedEffect
+        currentOnPositionChanged(state.index, item.id)
+    }
 
     /**
      * 控制栏里的按钮 / 胶片条是否持有焦点：此时左右键交给 Compose 焦点系统处理，
@@ -244,8 +282,7 @@ fun PhotoViewerScreen(
         runCatching { imageFocus.requestFocus() }
     }
 
-    // ---- 下键 / TAB / MENU 进工具行 ----
-    // 控制栏刚弹出的那几帧里 AnimatedVisibility 还没组合出按钮节点，等两帧再抢焦点，
+    // ---- 下键 / TAB / MENU 进工具行 ----    // 控制栏刚弹出的那几帧里 AnimatedVisibility 还没组合出按钮节点，等两帧再抢焦点，
     // 否则 requestFocus 必然抛异常（这正是「按下键进不去工具行」的原因）。
     var toolbarEnter by remember { mutableIntStateOf(0) }
     var filmEnter by remember { mutableIntStateOf(0) }
@@ -257,6 +294,44 @@ fun PhotoViewerScreen(
     var loadingPage by remember { mutableStateOf<PageRequest?>(null) }
     var pageError by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
+
+    // ---- 放映总进度浮层（点击左上角计数打开） ----
+    var seekOverlayOpen by remember { mutableStateOf(false) }
+    var resumeSlideshowAfterSeek by remember { mutableStateOf(false) }
+
+    fun dismissSeekOverlay() {
+        if (!seekOverlayOpen) return
+        seekOverlayOpen = false
+        if (resumeSlideshowAfterSeek && !state.slideshowPlaying) state.toggleSlideshow()
+        resumeSlideshowAfterSeek = false
+    }
+
+    fun openSeekOverlay() {
+        resumeSlideshowAfterSeek = state.slideshowPlaying
+        if (state.slideshowPlaying) state.pauseSlideshow()
+        seekOverlayOpen = true
+    }
+
+    // 系统返回手势兜底（平板触控的 OnBackPressedDispatcher 可能不走 KeyEvent）：
+    // 与根节点 onPreviewKeyEvent 的 Back/Escape 互斥，同一次返回只执行一次动作；
+    // 总进度浮层打开时先关浮层，否则退出看图/放映。
+    BackHandler {
+        if (seekOverlayOpen) {
+            dismissSeekOverlay()
+        } else {
+            currentOnClose()
+        }
+    }
+
+    fun jumpBySeek(target: Int) {
+        resumeSlideshowAfterSeek = false
+        seekOverlayOpen = false
+        pendingPage = null
+        failedPage = null
+        loadingPage = null
+        pageError = null
+        state.jumpToPhoto(target)
+    }
 
     fun showPage(request: PageRequest, decodedImage: Drawable? = null) {
         failedPage = null
@@ -339,25 +414,47 @@ fun PhotoViewerScreen(
     }
 
     // 三秒无操作后收起工具。工具或胶片条持有焦点时始终保留可见焦点。
-    LaunchedEffect(state.chromeVisible, state.infoExpanded, inToolbar, controlsInteraction) {
+    // 总进度浮层打开期间也不收起控制层，避免左上角计数在操作中途消失。
+    LaunchedEffect(state.chromeVisible, state.infoExpanded, inToolbar, controlsInteraction, seekOverlayOpen) {
         if (!state.chromeVisible) return@LaunchedEffect
         delay(ChromeAutoHideMs)
-        if (!inToolbar && !state.infoExpanded) state.hideChromeIfIdle()
+        if (!inToolbar && !state.infoExpanded && !seekOverlayOpen) state.hideChromeIfIdle()
+    }
+
+    // 关闭总进度浮层后把焦点还给全屏画面（跳转时由 index 变化触发的另一段逻辑兜底）。
+    LaunchedEffect(seekOverlayOpen) {
+        if (seekOverlayOpen) return@LaunchedEffect
+        repeat(2) { withFrameMillis { } }
+        if (!inToolbar) runCatching { imageFocus.requestFocus() }
     }
 
     // 解码成功才换页。失败留在当前照片，下一轮从失败项之后继续找。
-    LaunchedEffect(state.slideshowPlaying, slideshowIntervalMs) {
+    // 单一计时源：由 state.slideshowClock 逐帧推进，进度条与自动换张读同一份状态。
+    LaunchedEffect(state.slideshowPlaying, slideshowIntervalMs, state.index) {
+        val clock = state.slideshowClock
+        clock.configure(slideshowIntervalMs.toLong())
         if (!state.slideshowPlaying) return@LaunchedEffect
-        var cursor = state.index
+        var last = withFrameMillis { it }
         while (true) {
-            delay(slideshowIntervalMs.toLong())
-            val index = state.nextPhotoIndex(after = cursor) ?: continue
-            cursor = index
-            if (index == state.index) continue
+            val now = withFrameMillis { it }
+            val delta = (now - last).coerceAtLeast(0L)
+            last = now
+            if (!clock.advance(delta)) continue
+            val index = state.nextPhotoIndex() ?: continue
+            if (index == state.index) {
+                clock.reset()
+                continue
+            }
             val item = state.items.getOrNull(index) ?: continue
-            val image = decodeStageImage(context, item) ?: continue
+            val image = decodeStageImage(context, item)
+            if (image == null) {
+                clock.reset()
+                continue
+            }
             if (state.slideshowPlaying && state.items.getOrNull(index) == item) {
                 showPage(PageRequest(index, item, direction = 1), image)
+            } else {
+                clock.reset()
             }
         }
     }
@@ -370,6 +467,18 @@ fun PhotoViewerScreen(
             .onPreviewKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 controlsInteraction += 1
+                if (seekOverlayOpen) {
+                    return@onPreviewKeyEvent when (event.key) {
+                        Key.Back, Key.Escape -> {
+                            dismissSeekOverlay()
+                            true
+                        }
+                        // 方向键与确认键交给浮层里的滑块处理（左右逐档移动 / 确认跳转）。
+                        Key.DirectionLeft, Key.DirectionRight, Key.DirectionUp, Key.DirectionDown,
+                        Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> false
+                        else -> true
+                    }
+                }
                 if (event.key == Key.DirectionLeft || event.key == Key.DirectionRight ||
                     event.key == Key.DirectionUp || event.key == Key.DirectionDown) {
                     state.pauseSlideshow()
@@ -478,19 +587,53 @@ fun PhotoViewerScreen(
             }
 
             // ================= 左上浮层：LIVE 徽标常驻，其余信息随控制栏出现 =================
-            ViewerHud(
-                state = state,
-                contextTitle = contextTitle,
-                visible = hudVisible,
+            Column(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(start = TvDimen.ScreenPadding, top = TvDimen.SpaceL),
-            )
+                    .padding(start = TvDimen.ScreenPadding, top = TvDimen.SpaceM),
+            ) {
+                // 放映总进度计数：仅在控制层显示时出现（控制层隐藏时一并隐藏），点击打开进度浮层。
+                if (state.chromeVisible) {
+                    ProgressCounterChip(
+                        text = state.paddedCounter(),
+                        onClick = { openSeekOverlay() },
+                    )
+                    Spacer(Modifier.height(TvDimen.SpaceXs))
+                }
+                ViewerHud(
+                    state = state,
+                    contextTitle = contextTitle,
+                    visible = hudVisible,
+                )
+            }
+
+            // ================= 顶部居中的放映范围提示（进入后短暂显示） =================
+            if (scopeLabel.isNotBlank()) {
+                AnimatedVisibility(
+                    visible = scopeHintVisible,
+                    enter = fadeIn(tween(300)),
+                    exit = fadeOut(tween(500)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = TvDimen.SpaceL)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                ) {
+                    Text(
+                        text = scopeLabel,
+                        color = TvColor.TextPrimary,
+                        fontSize = TvType.Caption,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .background(TvColor.BgElevated, RoundedCornerShape(TvDimen.RadiusM))
+                            .padding(horizontal = TvDimen.SpaceM, vertical = TvDimen.SpaceXs),
+                    )
+                }
+            }
 
             // ================= 右上：幻灯片状态 =================
             if (state.chromeVisible) SlideshowIndicator(
                 state = state,
-                intervalMs = slideshowIntervalMs,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(end = TvDimen.ScreenPadding, top = TvDimen.SpaceM),
@@ -581,7 +724,27 @@ fun PhotoViewerScreen(
             }
         }
 
+        // ================= 单张放映进度条 =================
+        // 放在控制层之外、与底部浮层同级叠加：控制层隐藏时依然可见。
+        if (state.slideshowProgressVisible) {
+            SlideshowProgressBar(
+                clock = state.slideshowClock,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(4.dp),
+            )
+        }
 
+        // ================= 放映总进度浮层（点击左上角计数弹出） =================
+        if (seekOverlayOpen) {
+            SlideshowSeekOverlay(
+                state = state,
+                onJump = { target -> jumpBySeek(target) },
+                onDismiss = { dismissSeekOverlay() },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
     }
 }
 
@@ -662,7 +825,10 @@ private fun StageContent(
                         true
                     }
 
-                    Key.DirectionUp -> true
+                    Key.DirectionUp -> {
+                        onToggleInfo()
+                        true
+                    }
                     else -> false
                 }
             }
@@ -722,6 +888,46 @@ private fun StageContent(
                 }
 
                 else -> false
+            }
+        }
+        // 触控追加：轻点 = 确认键行为（普通照片切换控制层）；未放大/未全景时左右滑动 = 上一张/下一张。
+        // 仅处理指针事件，不改变上面的 onPreviewKeyEvent 方向键/确认键逻辑。
+        .pointerInput(active, item.id, zoomed, item.isVideo(), item.isLive, item.liveUrl) {
+            if (!active) return@pointerInput
+            val panoramicStage = item.isPanoramaPhoto()
+            val livePlayable = item.isLive && item.liveUrl.isNotBlank()
+            val canSwipe = !zoomed && !panoramicStage
+            val swipeThreshold = 64.dp.toPx()
+            val slop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                var totalX = 0f
+                var totalY = 0f
+                var dragging = false
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) break
+                    val delta = change.position - change.previousPosition
+                    totalX += delta.x
+                    totalY += delta.y
+                    if (!dragging && (abs(totalX) > slop || abs(totalY) > slop)) dragging = true
+                    if (dragging) change.consume()
+                }
+                when {
+                    !dragging -> when {
+                        item.isVideo() -> onOpenVideo()
+                        zoomed && !panoramicStage -> {
+                            state.toggleZoom()
+                            onEnterToolbar()
+                        }
+                        livePlayable -> state.playLiveOnce()
+                        else -> onToggleChrome()
+                    }
+                    canSwipe && abs(totalX) >= swipeThreshold && abs(totalX) > abs(totalY) * 1.5f -> {
+                        if (totalX < 0f) onNext() else onPrev()
+                    }
+                }
             }
         }
 
@@ -934,7 +1140,7 @@ private fun VideoStage(item: MediaItem) {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun SlideshowIndicator(state: PhotoViewerState, intervalMs: Int, modifier: Modifier = Modifier) {
+private fun SlideshowIndicator(state: PhotoViewerState, modifier: Modifier = Modifier) {
     if (!state.slideshowPlaying) return
     Row(
         modifier = modifier
@@ -956,32 +1162,286 @@ private fun SlideshowIndicator(state: PhotoViewerState, intervalMs: Int, modifie
             maxLines = 1,
             softWrap = false,
         )
-        SlideshowProgressBar(intervalMs)
     }
 }
 
+/** 单张放映进度条：直接读 [SlideshowClock] 的 fraction（与控制层显隐无关）。 */
 @Composable
-private fun SlideshowProgressBar(intervalMs: Int) {
-    val progress = remember { Animatable(0f) }
-    LaunchedEffect(intervalMs) {
-        while (true) {
-            progress.snapTo(0f)
-            progress.animateTo(1f, tween(intervalMs, easing = LinearEasing))
+private fun SlideshowProgressBar(clock: SlideshowClock, modifier: Modifier = Modifier) {
+    LinearProgressIndicator(
+        progress = { clock.fraction },
+        modifier = modifier,
+        color = TvColor.Accent,
+        trackColor = TvColor.Divider,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 放映总进度：左上角计数 + 点击弹出的可拖动进度条浮层
+// ---------------------------------------------------------------------------
+
+/**
+ * 左上角「当前张/总张数」计数（如 0007/0234）。
+ * 仅在控制层显示时出现；电视端可聚焦（确认键打开浮层），平板/触摸直接点击。
+ */
+@Composable
+private fun ProgressCounterChip(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val latestOnClick by rememberUpdatedState(onClick)
+    FocusCard(
+        onClick = onClick,
+        modifier = modifier
+            .height(40.dp)
+            .pointerInput(Unit) { detectTapGestures(onTap = { latestOnClick() }) },
+        cornerRadius = TvDimen.RadiusS,
+        focusedScale = TvDimen.FocusScale,
+    ) { focused ->
+        Box(
+            modifier = Modifier
+                .height(40.dp)
+                .background(if (focused) TvColor.Accent else Color.Black.copy(alpha = 0.62f))
+                .padding(horizontal = TvDimen.SpaceM),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = text,
+                color = if (focused) TvColor.Bg else TvColor.TextPrimary,
+                fontSize = TvType.Body,
+                fontWeight = FontWeight.Medium,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
-    Spacer(Modifier.width(TvDimen.SpaceS))
+}
+
+/**
+ * 总进度浮层：预览计数 + 可拖动滑块。
+ * - 平板：手指拖动滑块，拖动中只更新预览，松手才跳转。
+ * - 电视：焦点落在滑块上，左右键逐档移动，确认键跳转；返回键只关浮层不退出看图。
+ * - 数据来自当前播放列表 [PhotoViewerState.items] 与 [PhotoViewerState.index]。
+ */
+@Composable
+private fun SlideshowSeekOverlay(
+    state: PhotoViewerState,
+    onJump: (Int) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val total = state.items.size
+    if (total <= 0) return
+    var previewValue by remember(total, state.index) {
+        mutableFloatStateOf((state.index + 1).coerceIn(1, total).toFloat())
+    }
+    val sliderFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        repeat(3) {
+            withFrameMillis { }
+            if (runCatching { sliderFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+        }
+    }
+    val previewIndex = (previewValue.roundToInt() - 1).coerceIn(0, total - 1)
+    val hint = if (total <= 1) {
+        "当前仅有一张照片"
+    } else {
+        "拖动或按左右键调整 · 松手 / 确认跳转"
+    }
     Box(
-        Modifier
-            .width(96.dp)
-            .height(4.dp)
-            .background(TvColor.Divider, RoundedCornerShape(2.dp)),
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.48f))
+            .pointerInput(Unit) { detectTapGestures(onTap = { onDismiss() }) },
+        contentAlignment = Alignment.Center,
     ) {
-        Box(
-            Modifier
-                .fillMaxWidth(progress.value)
-                .height(4.dp)
-                .background(TvColor.Accent, RoundedCornerShape(2.dp)),
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.72f)
+                .background(TvColor.BgElevated, RoundedCornerShape(TvDimen.RadiusL))
+                .padding(horizontal = TvDimen.SpaceL, vertical = TvDimen.SpaceL)
+                .pointerInput(Unit) { detectTapGestures { } },
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = "放映进度",
+                color = TvColor.TextSecondary,
+                fontSize = TvType.Caption,
+                maxLines = 1,
+            )
+            Spacer(Modifier.height(TvDimen.SpaceS))
+            Text(
+                text = formatPaddedCounter(previewIndex, total),
+                color = TvColor.TextPrimary,
+                fontSize = TvType.Section,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Spacer(Modifier.height(TvDimen.SpaceL))
+            SlideshowSeekSlider(
+                value = previewValue,
+                total = total,
+                enabled = total > 1,
+                onChange = { previewValue = it },
+                onChangeFinished = { finalValue ->
+                    val target = (finalValue.roundToInt() - 1).coerceIn(0, total - 1)
+                    onJump(target)
+                },
+                focusRequester = sliderFocus,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(TvDimen.SpaceS))
+            Text(
+                text = hint,
+                color = TvColor.TextSecondary,
+                fontSize = TvType.Tiny,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
+ * 离散"一档一张"滑块：
+ * valueRange = 1f..total，steps = total - 1；onValueChange 只更新预览，onValueChangeFinished 才执行跳转。
+ * 自身可聚焦（描边 + 缩放），电视左右键逐档移动、确认键提交；触摸用拖动手势，松手提交。
+ */
+@Composable
+private fun SlideshowSeekSlider(
+    value: Float,
+    total: Int,
+    enabled: Boolean,
+    onChange: (Float) -> Unit,
+    onChangeFinished: (Float) -> Unit,
+    focusRequester: FocusRequester,
+    modifier: Modifier = Modifier,
+) {
+    val rangeStart = 1f
+    val rangeEnd = total.coerceAtLeast(1).toFloat()
+    val steps = (total - 1).coerceAtLeast(0)
+    val fraction = if (total <= 1) {
+        0f
+    } else {
+        ((value.coerceIn(rangeStart, rangeEnd) - rangeStart) / (rangeEnd - rangeStart)).coerceIn(0f, 1f)
+    }
+    val latestOnChange by rememberUpdatedState(onChange)
+    val latestOnChangeFinished by rememberUpdatedState(onChangeFinished)
+    var pendingValue by remember { mutableFloatStateOf(value.coerceIn(rangeStart, rangeEnd)) }
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.02f else 1f,
+        animationSpec = tween(140),
+        label = "seekSliderScale",
+    )
+    val ringAlpha by animateFloatAsState(
+        targetValue = if (focused) 1f else 0f,
+        animationSpec = tween(140),
+        label = "seekSliderRing",
+    )
+    val accentColor = TvColor.Accent
+    val trackColor = if (enabled) TvColor.Divider else TvColor.Divider.copy(alpha = 0.4f)
+    val thumbColor = if (enabled) TvColor.TextPrimary else TvColor.TextSecondary
+    val interaction = remember { MutableInteractionSource() }
+
+    fun emitValue(next: Float) {
+        val clamped = next.coerceIn(rangeStart, rangeEnd)
+        pendingValue = clamped
+        latestOnChange(clamped)
+    }
+
+    fun commit() {
+        latestOnChangeFinished(pendingValue)
+    }
+
+    Box(
+        modifier = modifier
+            .height(64.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .focusRequester(focusRequester)
+            .onFocusChanged { focused = it.isFocused }
+            .tvFocusRing(TvDimen.RadiusM, ringAlpha)
+            .focusable(interactionSource = interaction)
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    Key.DirectionLeft -> {
+                        if (enabled) emitValue(pendingValue - 1f)
+                        true
+                    }
+                    Key.DirectionRight -> {
+                        if (enabled) emitValue(pendingValue + 1f)
+                        true
+                    }
+                    Key.DirectionUp, Key.DirectionDown -> true
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                        commit()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .pointerInput(enabled, total) {
+                if (!enabled) return@pointerInput
+                val thumbInset = 14.dp.toPx()
+                fun valueAt(x: Float): Float {
+                    val usable = (size.width - 2f * thumbInset).coerceAtLeast(1f)
+                    val f = ((x - thumbInset) / usable).coerceIn(0f, 1f)
+                    // 一档一张：把指针位置吸附到 1..total 的整数档位。
+                    val raw = rangeStart + f * steps.toFloat()
+                    return raw.roundToInt().coerceIn(1, total).toFloat()
+                }
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    emitValue(valueAt(down.position.x))
+                    down.consume()
+                    drag(down.id) { change ->
+                        emitValue(valueAt(change.position.x))
+                        change.consume()
+                    }
+                    commit()
+                }
+            },
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val trackHeight = 8.dp.toPx()
+            val thumbRadius = 14.dp.toPx()
+            val inset = thumbRadius
+            val usable = (size.width - 2f * inset).coerceAtLeast(1f)
+            val centerY = size.height / 2f
+            val centerX = inset + usable * fraction
+            drawRoundRect(
+                color = trackColor,
+                topLeft = Offset(inset, centerY - trackHeight / 2f),
+                size = Size(usable, trackHeight),
+                cornerRadius = CornerRadius(trackHeight / 2f),
+            )
+            if (enabled && fraction > 0f) {
+                drawRoundRect(
+                    color = accentColor,
+                    topLeft = Offset(inset, centerY - trackHeight / 2f),
+                    size = Size(usable * fraction, trackHeight),
+                    cornerRadius = CornerRadius(trackHeight / 2f),
+                )
+            }
+            drawCircle(
+                color = thumbColor,
+                radius = thumbRadius,
+                center = Offset(centerX, centerY),
+            )
+            if (enabled) {
+                drawCircle(
+                    color = accentColor,
+                    radius = thumbRadius * 0.42f,
+                    center = Offset(centerX, centerY),
+                )
+            }
+        }
     }
 }
 

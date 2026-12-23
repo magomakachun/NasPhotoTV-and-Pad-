@@ -113,12 +113,16 @@ class FnOsMediaRepository(
     override suspend fun getMedia(albumId: String): List<MediaItem> =
         albums.loadMedia(albumId, fresh = false)
 
-    /** 屏保和新打开的相册重新核验。原图返回可复用同一轮的完整结果，失败页则从断点重试。 */
+    /**
+     * 相册详情加载：只要该 albumId 已完整缓存就直接命中（0 请求）。
+     * 只有显式刷新（refreshToken 变化会先 invalidateAlbumMedia）或切换账号（仓库重建）才重新拉取；
+     * 未完成的分页仍用 resume=true 从断点继续。
+     */
     internal suspend fun refreshAlbumMedia(
         albumId: String,
         resume: Boolean = false,
         onProgress: ((List<MediaItem>) -> Unit)? = null,
-    ): List<MediaItem> = albums.loadMedia(albumId, fresh = !resume, resume = resume, onProgress = onProgress)
+    ): List<MediaItem> = albums.loadMedia(albumId, fresh = false, resume = resume, onProgress = onProgress)
 
     internal fun invalidateAlbumMedia() = albums.invalidateMedia()
 
@@ -314,6 +318,9 @@ class FnOsMediaRepository(
     override suspend fun getFolderMedia(folderId: String, limit: Int): List<MediaItem> =
         folders.getMedia(folderId, limit)
 
+    override suspend fun getFolderSubtreeMedia(folderId: String, limit: Int): Map<String, List<MediaItem>> =
+        folders.getSubtreeMedia(folderId, limit)
+
     override suspend fun getMediaItem(id: String): MediaItem? =
         recentCache.firstOrNull { it.id == id }
             ?: albums.findMedia(id)
@@ -337,8 +344,12 @@ class FnOsMediaRepository(
      * 否则目录里的照片卡片与全屏大图都会是空白（1.2.8 用户反馈）。
      */
     private fun parseMedia(json: JSONObject): MediaItem? {
+        val firstSeenShape = NasDiag.dumpRawJsonOnce(json)
         val id = json.optLong("id", 0L)
-        if (id <= 0L) return null
+        if (id <= 0L) {
+            NasDiag.log("parseMedia", "[ID] skipped: json.id=${json.opt("id")} missing or <= 0, MediaItem.id not produced")
+            return null
+        }
 
         val urls = resolveMediaUrls(json, id, baseUrl)
         val fileName = firstNonBlank(json, "fileName", "name")
@@ -346,9 +357,29 @@ class FnOsMediaRepository(
         val extension = fileName.substringAfterLast('.', "").uppercase()
         val width = json.optInt("width", 0)
         val height = json.optInt("height", 0)
-        val captured = firstNonBlank(json, "dateTime", "photoDateTime", "createTime", "mtime").trim()
+        val captured = firstNonBlank(json, "dateTime", "photoDateTime", "createTime").trim()
+        val exifSources = buildList {
+            fun addExif(raw: Any?) {
+                when (raw) {
+                    is JSONObject -> add(raw)
+                    is String -> if (raw.trimStart().startsWith("{")) {
+                        runCatching { JSONObject(raw) }.getOrNull()?.let(::add)
+                    }
+                    else -> Unit
+                }
+            }
+            addExif(json.opt("exif"))
+            addExif(json.opt("exifInfo"))
+            json.optJSONObject("additional")?.let { additional ->
+                addExif(additional.opt("exif"))
+            }
+        }
+        // 顶层平铺优先，嵌套 exif / exifInfo / additional.exif 兼容兜底。
+        val metaSources = listOf(json) + exifSources
+        // 时间只用 dateTime → photoDateTime → createTime 回退。
+        val shotAtRaw = firstNonBlank(json, "dateTime", "photoDateTime", "createTime").trim()
 
-        return MediaItem(
+        val item = MediaItem(
             id = id.toString(),
             title = fileName.substringBeforeLast('.').ifBlank {
                 if (isVideo) "未命名视频" else "未命名照片"
@@ -365,10 +396,99 @@ class FnOsMediaRepository(
             albumId = "",
             starred = json.optInt("isCollect", 0) == 1,
             extension = extension,
-            filePath = firstNonBlank(json, "filePath", "path", "showFilePath"),
+            filePath = firstNonBlank(json, "filePath"),
             location = parseFnOsPhotoLocation(json),
             captureTime = parseCaptureTime(captured),
+            shotAtRaw = shotAtRaw,
+            modifyTimeRaw = firstNonBlank(json, "mtime", "modifyTime", "updateTime", "dateTime", "photoDateTime", "createTime")
+                .takeIf { parsePhotoDateTime(it) != null }
+                .orEmpty(),
+            cameraMake = exifString(metaSources, "make", "cameraMake", "deviceMake"),
+            cameraModel = exifString(metaSources, "model", "cameraModel", "deviceModel"),
+            lensModel = exifString(metaSources, "lensModel", "lens", "lensName"),
+            focalLength = exifString(metaSources, "focalLength", "focalLengthIn35mmFilm", "focal"),
+            aperture = exifString(metaSources, "fumber", "fNumber", "aperture", "fStop"),
+            shutterSpeed = exifString(metaSources, "exposureTime", "shutterSpeed", "shutter", "exposure"),
+            iso = exifString(metaSources, "isoSpeedRatings", "iso", "isoSpeed", "photographicSensitivity", "isospeedratings"),
         )
+
+        NasDiag.log(
+            "parseMedia",
+            "[ID] MediaItem.id = json.optLong(\"id\").toString() = \"${item.id}\" (raw json.id=${json.opt("id")})",
+        )
+        if (firstSeenShape) {
+            val rawId = json.opt("id")
+            val (pathField, pathValue) = firstNonBlankSource(json, "filePath")
+            val (nameField, nameValue) = firstNonBlankSource(json, "fileName", "name")
+            val (timeField, timeValue) = firstNonBlankSource(json, "dateTime", "photoDateTime", "createTime")
+            val rawExif = json.opt("exif")
+            val exifParts = listOfNotNull(
+                if (rawExif is String && rawExif.trimStart().startsWith("{")) {
+                    runCatching { JSONObject(rawExif) }.getOrNull()?.let {
+                        "exif(string).keys=${it.keys().asSequence().toList().sorted()}"
+                    }
+                } else null,
+                (rawExif as? JSONObject)?.let { "exif(object).keys=${it.keys().asSequence().toList().sorted()}" },
+                (json.opt("exifInfo") as? JSONObject)?.let { "exifInfo.keys=${it.keys().asSequence().toList().sorted()}" },
+                ((json.optJSONObject("additional")?.opt("exif")) as? JSONObject)?.let {
+                    "additional.exif.keys=${it.keys().asSequence().toList().sorted()}"
+                },
+            )
+            NasDiag.log(
+                "parseMedia",
+                "[ROLE] 服务端照片数字ID: field=json.id rawType=${rawId?.javaClass?.simpleName ?: "null"} " +
+                    "rawValue=${json.opt("id")} -> MediaItem.id=\"${item.id}\"",
+            )
+            NasDiag.log("parseMedia", "[ROLE] 路径: field=${pathField.ifBlank { "<none>" }} value=\"${item.filePath}\" (raw=\"$pathValue\")")
+            NasDiag.log("parseMedia", "[ROLE] 文件名: field=${nameField.ifBlank { "<none>" }} value=\"${item.title}.${item.extension}\" (raw=\"$nameValue\")")
+            NasDiag.log(
+                "parseMedia",
+                "[ROLE] 时间: dateTaken.field=${timeField.ifBlank { "<none>" }} raw=\"$timeValue\" -> dateTaken=${item.dateTaken} " +
+                    "captureTime=${item.captureTime}; shotAtRaw=\"${item.shotAtRaw}\"; modifyTimeRaw=\"${item.modifyTimeRaw}\"",
+            )
+            NasDiag.log(
+                "parseMedia",
+                "[ROLE] EXIF: sources=[${exifParts.joinToString(" | ")}] " +
+                    "make=\"${item.cameraMake}\" model=\"${item.cameraModel}\" lens=\"${item.lensModel}\" " +
+                    "focal=\"${item.focalLength}\" aperture=\"${item.aperture}\" shutter=\"${item.shutterSpeed}\" iso=\"${item.iso}\"",
+            )
+        }
+        return item
+    }
+
+    private fun firstNonBlankSource(json: JSONObject, vararg names: String): Pair<String, String> {
+        for (name in names) {
+            val value = json.optString(name)
+            if (value.isNotBlank() && value != "null") return name to value
+        }
+        return "" to ""
+    }
+
+    /** EXIF 字段在不同 fnOS 版本里可能在顶层或 exif / additional.exif 对象里；取第一个非空值，字段名大小写不敏感。 */
+    private fun exifString(sources: List<JSONObject>, vararg names: String): String {
+        for (name in names) {
+            for (source in sources) {
+                val value = source.optIgnoreCase(name) ?: continue
+                if (value == JSONObject.NULL) continue
+                val text = when (value) {
+                    is String -> value.trim()
+                    is Number -> value.toString()
+                    else -> ""
+                }
+                if (text.isNotBlank() && text != "null") return text
+            }
+        }
+        return ""
+    }
+
+    private fun JSONObject.optIgnoreCase(name: String): Any? {
+        if (has(name)) return opt(name)
+        val keys = keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (key.equals(name, ignoreCase = true)) return opt(key)
+        }
+        return null
     }
 
     private fun parseDate(raw: String): LocalDate {

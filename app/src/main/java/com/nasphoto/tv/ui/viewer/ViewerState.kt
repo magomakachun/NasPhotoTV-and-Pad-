@@ -11,6 +11,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -18,6 +19,40 @@ import androidx.compose.ui.platform.LocalContext
 import com.nasphoto.tv.data.FavoritesStore
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
+
+/**
+ * 放映计时唯一数据源：单张进度、自动换张（以及后续总进度）共用这一份状态。
+ *
+ * - 进度 = [elapsedMs] / [durationMs]，[fraction] 供进度条直接读取（lambda 形式延迟到绘制阶段）。
+ * - 暂停：驱动循环停止推进，[elapsedMs] 保留；恢复：从保留值继续。
+ * - 换张：[reset] 归零。
+ */
+@Stable
+class SlideshowClock {
+    var elapsedMs by mutableLongStateOf(0L)
+        private set
+
+    var durationMs by mutableLongStateOf(1L)
+        private set
+
+    val fraction: Float
+        get() = if (durationMs <= 0L) 0f else (elapsedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+
+    fun configure(durationMs: Long) {
+        this.durationMs = durationMs.coerceAtLeast(1L)
+        if (elapsedMs > this.durationMs) elapsedMs = this.durationMs
+    }
+
+    fun reset() {
+        elapsedMs = 0L
+    }
+
+    /** 推进计时，返回是否已走满本张停留时长。 */
+    fun advance(deltaMs: Long): Boolean {
+        if (deltaMs > 0L) elapsedMs = (elapsedMs + deltaMs).coerceAtMost(durationMs)
+        return elapsedMs >= durationMs
+    }
+}
 
 /**
  * ================= 全屏图片浏览器的 UI 状态（viewer-dev 维护） =================
@@ -53,6 +88,13 @@ class PhotoViewerState(
     var slideshowPlaying by mutableStateOf(startSlideshow && items.any { it.type == MediaType.PHOTO })
         private set
 
+    /** 单张进度条是否显示（不随控制层显隐；暂停时保留进度）。 */
+    var slideshowProgressVisible by mutableStateOf(slideshowPlaying)
+        private set
+
+    /** 放映计时唯一数据源（单张进度 / 自动换张 / 后续总进度共用）。 */
+    val slideshowClock = SlideshowClock()
+
     /** 放大查看：全屏适应 <-> 2× 放大 */
     var zoomed by mutableStateOf(false)
 
@@ -86,6 +128,9 @@ class PhotoViewerState(
     val hasNext: Boolean get() = index < items.lastIndex
     val counterText: String get() = "${index + 1} / ${items.size}"
 
+    /** 当前张/总张数（补零对齐，如 0007/0234），计数与拖动预览共用这一份。 */
+    fun paddedCounter(targetIndex: Int = index): String = formatPaddedCounter(targetIndex, items.size)
+
     /** 刷新与恢复时重新绑定媒体；按 ID 保留当前照片，删除后安全退回相邻位置。 */
     fun updateItems(updated: List<MediaItem>) {
         if (items == updated) return
@@ -93,7 +138,10 @@ class PhotoViewerState(
         items = updated
         index = updated.indexOfFirst { it.id == selectedId }.takeIf { it >= 0 }
             ?: index.coerceIn(0, updated.lastIndex.coerceAtLeast(0))
-        if (updated.none { it.type == MediaType.PHOTO }) slideshowPlaying = false
+        if (updated.none { it.type == MediaType.PHOTO }) {
+            slideshowPlaying = false
+            slideshowProgressVisible = false
+        }
     }
 
     /**
@@ -116,6 +164,7 @@ class PhotoViewerState(
         // 到边界时循环（幻灯片无缝滚动、手动切换也不「卡住」）
         index = ((next % n) + n) % n
         direction = if (delta >= 0) 1 else -1
+        slideshowClock.reset()
         resetPan()
     }
 
@@ -130,7 +179,28 @@ class PhotoViewerState(
         if (target !in items.indices || target == index) return
         this.direction = direction
         index = target
+        slideshowClock.reset()
         resetPan()
+    }
+
+    /**
+     * 总进度拖动/跳转：跳到目标张，把单张计时归零并从新位置继续放映。
+     * 只复用既有 [index] 与 [slideshowClock]，不另存"当前第几张"。
+     */
+    fun jumpToPhoto(target: Int) {
+        val n = items.size
+        if (n <= 0) return
+        val clamped = target.coerceIn(0, n - 1)
+        if (clamped != index) {
+            direction = if (clamped > index) 1 else -1
+            index = clamped
+            resetPan()
+        }
+        slideshowClock.reset()
+        if (items.any { it.type == MediaType.PHOTO }) {
+            slideshowPlaying = true
+            slideshowProgressVisible = true
+        }
     }
 
     // ---------------- 控制栏 ----------------
@@ -171,7 +241,9 @@ class PhotoViewerState(
     // ---------------- 幻灯片 ----------------
 
     fun toggleSlideshow() {
-        slideshowPlaying = !slideshowPlaying && items.any { it.type == MediaType.PHOTO }
+        val next = !slideshowPlaying && items.any { it.type == MediaType.PHOTO }
+        slideshowPlaying = next
+        slideshowProgressVisible = next
         chromeVisible = true
     }
 
@@ -237,6 +309,7 @@ class PhotoViewerState(
                     zoomed = (v[1] as? Boolean) ?: false
                     infoExpanded = (v[2] as? Boolean) ?: false
                     slideshowPlaying = (v[3] as? Boolean) ?: false
+                    slideshowProgressVisible = slideshowPlaying
                     chromeVisible = (v.getOrNull(4) as? Boolean) ?: false
                 }
             },
@@ -280,3 +353,14 @@ fun formatDuration(ms: Long): String {
 
 /** 图片是否为视频 */
 fun MediaItem.isVideo(): Boolean = type == MediaType.VIDEO
+
+/**
+ * 放映张数文本：当前张（0-based 索引 + 1）/ 总张数。
+ * 补零位数随总张数自适应（至少 4 位），例如 0007/0234；空列表返回 0000/0000。
+ */
+fun formatPaddedCounter(zeroBasedIndex: Int, total: Int): String {
+    if (total <= 0) return "0000/0000"
+    val width = total.toString().length.coerceAtLeast(4)
+    val current = (zeroBasedIndex + 1).coerceIn(1, total)
+    return current.toString().padStart(width, '0') + "/" + total.toString().padStart(width, '0')
+}

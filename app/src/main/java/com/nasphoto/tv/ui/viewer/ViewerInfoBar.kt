@@ -11,6 +11,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,6 +33,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -42,6 +46,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
@@ -57,17 +62,33 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nasphoto.tv.data.NasDiag
+import com.nasphoto.tv.data.SettingsStore
+import com.nasphoto.tv.data.buildInfoDiagnosticMessage
+import com.nasphoto.tv.data.formatResolvedPhotoTime
+import com.nasphoto.tv.data.formatCameraModel
+import com.nasphoto.tv.data.formatExifAperture
+import com.nasphoto.tv.data.formatExifFocal
+import com.nasphoto.tv.data.formatExifIso
+import com.nasphoto.tv.data.formatExifShutter
 import com.nasphoto.tv.data.model.MediaItem
+import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.data.model.PhotoLocation
 import com.nasphoto.tv.data.model.isPanoramaPhoto
 import com.nasphoto.tv.data.model.isRawPhoto
 import com.nasphoto.tv.data.model.locationAreaTitle
+import com.nasphoto.tv.data.model.pixelSize
+import com.nasphoto.tv.data.resolvePhotoModifiedTime
+import com.nasphoto.tv.data.resolvePhotoShotTime
 import com.nasphoto.tv.ui.common.FocusCard
 import com.nasphoto.tv.ui.common.MediaImage
+import com.nasphoto.tv.data.formatDisplayDate
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvType
@@ -175,10 +196,14 @@ private fun ThumbCell(
         label = "thumbAlpha",
     )
     val shape = remember { RoundedCornerShape(TvDimen.RadiusM - 2.dp) }
+    val latestOnClick by rememberUpdatedState(onClick)
 
     FocusCard(
         onClick = onClick,
-        modifier = Modifier.size(width = 112.dp, height = 64.dp),
+        modifier = Modifier
+            .size(width = 112.dp, height = 64.dp)
+            // 触控追加：手指点按并确认缩略图选择，不新增第二个焦点/点击节点。
+            .pointerInput(Unit) { detectTapGestures(onTap = { latestOnClick() }) },
         cornerRadius = TvDimen.RadiusM - 2.dp,
         focusedScale = TvDimen.FocusScale,
         focusRequester = focusRequester,
@@ -263,7 +288,6 @@ fun ViewerHud(
     modifier: Modifier = Modifier,
 ) {
     val item = state.current ?: return
-    val fileSize = rememberFileSizeText(item.sizeBytes)
     AnimatedVisibility(
         visible = visible || state.infoExpanded,
         enter = fadeIn(tween(160)),
@@ -289,28 +313,136 @@ fun ViewerHud(
             }
             if (state.infoExpanded) {
                 Spacer(Modifier.height(TvDimen.SpaceS))
-                if (contextTitle.isNotBlank()) {
-                    RailMeta("相册", contextTitle)
-                    Spacer(Modifier.height(TvDimen.SpaceXs))
-                }
-                item.location?.viewerPlaceLabel()?.let { place ->
-                    RailMeta("拍摄地点", place)
-                    Spacer(Modifier.height(TvDimen.SpaceXs))
-                }
-                RailMeta("尺寸", item.resolution.ifBlank { "—" })
-                Spacer(Modifier.height(TvDimen.SpaceXs))
-                RailMeta("文件", listOf(fileSize, item.extension.uppercase(),
-                    if (item.isVideo()) formatDuration(item.durationMs) else "")
-                    .filter { it.isNotBlank() }.joinToString(" · "))
-                Spacer(Modifier.height(TvDimen.SpaceXs))
-                HudBadges(item)
+                MediaInfoDetails(item = item, contextTitle = contextTitle)
             }
         }
     }
 }
 
+/** 信息面板的分组内容（看图 / 视频播放器共用）：缺失字段整行隐藏，不显示 null / 1970。 */
+@Composable
+fun MediaInfoDetails(
+    item: MediaItem,
+    contextTitle: String,
+    modifier: Modifier = Modifier,
+) {
+    val fileSize = rememberFileSizeText(item.sizeBytes)
+    val context = LocalContext.current
+    Column(modifier) {
+        val shotRows = buildList {
+            resolvePhotoShotTime(item)?.let { add("拍摄时间" to formatResolvedPhotoTime(it)) }
+            formatCameraModel(item.cameraMake, item.cameraModel)
+                .takeIf(String::isNotBlank)
+                ?.let { add("机型" to it) }
+            item.lensModel.trim()
+                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) && it != "0" }
+                ?.let { add("镜头" to it) }
+            // 每项独立成行，缺失即整行隐藏；formatExif* 已过滤 null/空串/0。
+            formatExifFocal(item.focalLength)?.let { add("焦距" to it) }
+            formatExifAperture(item.aperture)?.let { add("光圈" to it) }
+            formatExifShutter(item.shutterSpeed)?.let { add("快门" to it) }
+            formatExifIso(item.iso)?.let { add("ISO" to it) }
+            item.resolution.trim()
+                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                ?.let { add("分辨率" to it) }
+            item.pixelSize()?.let { (width, height) ->
+                val megapixels = width.toDouble() * height.toDouble() / 1_000_000.0
+                if (megapixels > 0.0) {
+                    add("像素" to String.format(Locale.US, "%.1fMP", megapixels))
+                }
+            }
+            if (item.sizeBytes > 0L) add("文件大小" to fileSize)
+        }
+
+        val path = item.filePath.trim()
+        val pathFolder = path.replace('\\', '/')
+            .substringBeforeLast('/', "")
+            .substringAfterLast('/')
+            .trim()
+        val nasLabel = SettingsStore.nas.name.trim().ifBlank { SettingsStore.nas.host.trim() }
+        val folderLabel = pathFolder.ifBlank { contextTitle.trim() }
+        val fileType = listOfNotNull(
+            item.extension.trim().uppercase(Locale.ROOT).takeIf(String::isNotBlank),
+            when (item.type) {
+                MediaType.PHOTO -> "照片"
+                MediaType.VIDEO -> "视频"
+                MediaType.AUDIO -> "音频"
+            },
+            formatDuration(item.durationMs).takeIf { it.isNotBlank() && item.isVideo() },
+        ).joinToString(" · ")
+        val fileRows = buildList {
+            if (path.isNotBlank()) add(Triple("完整路径", path, true))
+            if (nasLabel.isNotBlank()) add(Triple("所在 NAS", nasLabel, false))
+            if (folderLabel.isNotBlank()) add(Triple("文件夹", folderLabel, false))
+            if (fileType.isNotBlank()) add(Triple("文件类型", fileType, false))
+            resolvePhotoModifiedTime(item)?.let {
+                add(Triple("修改时间", formatResolvedPhotoTime(it), false))
+            }
+        }
+
+        if (shotRows.isNotEmpty()) {
+            SectionTitle("拍摄信息")
+            shotRows.forEach { (label, value) ->
+                RailMeta(label, value)
+                Spacer(Modifier.height(TvDimen.SpaceXs))
+            }
+        }
+        if (fileRows.isNotEmpty()) {
+            if (shotRows.isNotEmpty()) Spacer(Modifier.height(TvDimen.SpaceXs))
+            SectionTitle("文件位置")
+            fileRows.forEach { (label, value, wrap) ->
+                RailMeta(label, value, wrap = wrap)
+                Spacer(Modifier.height(TvDimen.SpaceXs))
+            }
+        }
+
+        val location = item.location
+        val placeLabel = location?.viewerPlaceLabel().orEmpty()
+        val latitude = location?.latitude
+        val longitude = location?.longitude
+        val hasCoord = latitude != null && longitude != null
+        val coordinates = if (hasCoord) {
+            String.format(Locale.US, "%.6f, %.6f", latitude, longitude)
+        } else {
+            ""
+        }
+        val gpsText = listOf(placeLabel, coordinates).filter(String::isNotBlank).joinToString(" · ")
+        val locationVisible = gpsText.isNotBlank()
+        val visibleRows = buildSet {
+            shotRows.forEach { add(it.first) }
+            fileRows.forEach { add(it.first) }
+            if (locationVisible) add("位置")
+            if (locationVisible && hasCoord) add("地图入口")
+        }
+        val infoDiagnostic = buildInfoDiagnosticMessage(item, gpsText, hasCoord, visibleRows)
+        LaunchedEffect(item.id, infoDiagnostic) { NasDiag.log("INFO", infoDiagnostic) }
+        if (locationVisible) {
+            if (shotRows.isNotEmpty() || fileRows.isNotEmpty()) {
+                Spacer(Modifier.height(TvDimen.SpaceXs))
+            }
+            SectionTitle("位置")
+            // 无经纬度时不显示地图入口（不可点击），只显示地名文本。
+            val openMap: (() -> Unit)? = if (latitude != null && longitude != null) {
+                { openMapAt(context, latitude, longitude, placeLabel) }
+            } else {
+                null
+            }
+            GpsMetaRow(gpsText, openMap)
+            Spacer(Modifier.height(TvDimen.SpaceXs))
+        }
+
+        if (shotRows.isNotEmpty() || fileRows.isNotEmpty() || locationVisible) {
+            Spacer(Modifier.height(TvDimen.SpaceS))
+            HudBadges(item)
+        }
+    }
+}
+
 private fun PhotoLocation.viewerPlaceLabel(): String? {
-    val name = listOf(region, locality).filter(String::isNotBlank).distinct().joinToString(" · ")
+    val name = when {
+        locality.isNotBlank() && region.isNotBlank() && locality.contains(region) -> locality
+        else -> listOf(region, locality).filter(String::isNotBlank).distinct().joinToString(" · ")
+    }
     if (name.isNotEmpty()) return name
 
     val latitude = latitude
@@ -371,10 +503,78 @@ private fun HudBadge(text: String, dotColor: Color, modifier: Modifier = Modifie
     }
 }
 
-/** 「标签：值」一行，值单行省略 */
 @Composable
-private fun RailMeta(label: String, value: String) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+private fun SectionTitle(title: String) {
+    Text(
+        text = title,
+        color = TvColor.Accent,
+        fontSize = TvType.Tiny,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(bottom = TvDimen.SpaceXs),
+    )
+}
+
+@Composable
+private fun GpsMetaRow(value: String, onOpenMap: (() -> Unit)?) {
+    val latestOpenMap by rememberUpdatedState(onOpenMap)
+    val rowModifier = if (onOpenMap != null) {
+        Modifier
+            .fillMaxWidth()
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = { latestOpenMap?.invoke() })
+            }
+    } else {
+        Modifier.fillMaxWidth()
+    }
+    Row(rowModifier, verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = "GPS：",
+            color = Color.White.copy(alpha = 0.42f),
+            fontSize = TvType.Caption,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Text(
+            text = value,
+            color = Color.White.copy(alpha = 0.72f),
+            fontSize = TvType.Caption,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (onOpenMap != null) {
+            Spacer(Modifier.width(TvDimen.SpaceXs))
+            Text(
+                text = "地图 ›",
+                color = TvColor.Accent,
+                fontSize = TvType.Caption,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+private fun openMapAt(context: Context, latitude: Double, longitude: Double, label: String) {
+    val coordinates = String.format(Locale.US, "%.6f,%.6f", latitude, longitude)
+    val encodedLabel = Uri.encode(label)
+    val query = if (label.isNotBlank()) "$coordinates($encodedLabel)" else coordinates
+    val opened = runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:$coordinates?q=$query")))
+    }.isSuccess
+    if (!opened) {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://uri.amap.com/marker?position=$longitude,$latitude&name=$encodedLabel")),
+            )
+        }
+    }
+}
+
+/** 「标签：值」一行，值单行省略（[wrap] 时允许最多 3 行，用于完整路径） */
+@Composable
+private fun RailMeta(label: String, value: String, wrap: Boolean = false) {
+    Row(verticalAlignment = if (wrap) Alignment.Top else Alignment.CenterVertically) {
         Text(
             text = "$label：",
             color = Color.White.copy(alpha = 0.42f),
@@ -386,16 +586,15 @@ private fun RailMeta(label: String, value: String) {
             text = value,
             color = Color.White.copy(alpha = 0.72f),
             fontSize = TvType.Caption,
-            maxLines = 1,
-            softWrap = false,
+            maxLines = if (wrap) 3 else 1,
+            softWrap = wrap,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
     }
 }
 
-private fun railDateText(item: MediaItem): String =
-    "${item.dateTaken.year}年${item.dateTaken.monthValue}月${item.dateTaken.dayOfMonth}日"
+private fun railDateText(item: MediaItem): String = formatDisplayDate(item.dateTaken)
 
 /** 不改变布局的透明度（避免每帧重组，只有焦点/高亮变化时生效） */
 private fun Modifier.graphicsLayerAlpha(a: Float): Modifier =

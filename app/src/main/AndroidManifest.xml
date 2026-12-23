@@ -17,6 +17,13 @@
     <uses-feature
         android:name="android.software.leanback"
         android:required="false" />
+    <!--
+      声明支持在 Leanback 设备上触控（平板触控追加）。
+      required=false：不会被没有触控的纯遥控电视过滤掉，也不会因平板未声明该 Leanback 特性而被过滤。
+    -->
+    <uses-feature
+        android:name="android.software.leanback.supports_touch"
+        android:required="false" />
     <uses-feature
         android:name="android.hardware.touchscreen"
         android:required="false" />
@@ -42,7 +49,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|uiMode"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|density|fontScale|uiMode"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="landscape">

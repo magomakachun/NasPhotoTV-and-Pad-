@@ -39,7 +39,10 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.nasphoto.tv.data.SortKey
+import com.nasphoto.tv.data.SortOrder
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.ui.common.rememberBackgroundState
@@ -65,9 +68,10 @@ internal fun GalleryTimelineTab(
     onRetry: () -> Unit,
     onOpenPhoto: (List<MediaItem>, Int, String) -> Unit,
     onOpenVideo: (List<MediaItem>, Int, String) -> Unit,
+    sortOrder: SortOrder = SortOrder(),
 ) {
-    val timeline by rememberBackgroundState(items, columns) {
-        GalleryTimeline(items, columns.coerceAtLeast(1))
+    val timeline by rememberBackgroundState(items, columns, sortOrder) {
+        GalleryTimeline(items, columns.coerceAtLeast(1), sortOrder)
     }
     val gridState = rememberLazyGridState()
     val retryRequester = remember { FocusRequester() }
@@ -79,6 +83,18 @@ internal fun GalleryTimelineTab(
     val data = timeline
     val failure = error?.takeUnless { loading }
     val hasMedia = data != null && data.items.isNotEmpty()
+    var sortOrderSeen by remember { mutableStateOf(sortOrder) }
+
+    // 浏览网格置顶：切换排序后回到第一项；进入入口时状态本就从 0 开始，从看图/设置返回时
+    // 由 SaveableStateHolder 恢复原焦点与滚动位置，不在这里回顶。与放映续播位置互不影响。
+    LaunchedEffect(sortOrder) {
+        if (sortOrderSeen != sortOrder) {
+            sortOrderSeen = sortOrder
+            focusedMediaId = null
+            focusedMediaIndex = 0
+            gridState.scrollToItem(0)
+        }
+    }
 
     fun moveToMedia(target: Int) {
         if (data == null) return
@@ -143,6 +159,7 @@ internal fun GalleryTimelineTab(
                 val usableWidth = maxWidth - TvDimen.ScreenPadding * 2 - TvDimen.SpaceS * (data.columns - 1)
                 val tileWidth = (usableWidth / data.columns).value.toInt().coerceAtLeast(1)
                 val tileHeight = (tileWidth * 2f / 3).roundToInt().coerceAtLeast(1)
+                Box(Modifier.fillMaxSize()) {
                 LazyVerticalGrid(
                     state = gridState,
                     columns = GridCells.Fixed(data.columns),
@@ -214,6 +231,17 @@ internal fun GalleryTimelineTab(
                         }
                     }
                 }
+                GridScrollbar(
+                    gridState = gridState,
+                    totalRows = data.rowCount,
+                    rowHeight = tileHeight.dp + TvDimen.SpaceS,
+                    totalItemCount = data.items.size,
+                    rowFirstGridIndex = { row -> data.scrollAnchorOfRow(row) },
+                    gridIndexToRow = { gridIndex -> data.rowForLazyIndex(gridIndex) },
+                    itemIndexAtRow = { row -> data.itemIndexAtRow(row) },
+                    modifier = Modifier.matchParentSize(),
+                )
+                }
             }
         }
     }
@@ -262,27 +290,44 @@ private sealed interface TimelineEntry {
 private data class MediaRowRange(val start: Int, val endExclusive: Int, val scrollAnchor: Int)
 
 /** 每个日期从新行开始。保存媒体行号，让上下键始终跳过日期标题。 */
-private class GalleryTimeline(source: List<MediaItem>, val columns: Int) {
-    val items = source.asSequence().filter { it.type != MediaType.AUDIO }.distinctBy { it.id }
-        .sortedWith(compareByDescending<MediaItem> { it.dateTaken }.thenByDescending { it.captureTime })
-        .toList()
+private class GalleryTimeline(source: List<MediaItem>, val columns: Int, sortOrder: SortOrder) {
+    val items = sortOrder.sorted(
+        source.asSequence().filter { it.type != MediaType.AUDIO }.distinctBy { it.id }.toList(),
+    )
 
     private val indicesById = items.withIndex().associate { (index, item) -> item.id to index }
     private val rows = mutableListOf<MediaRowRange>()
     private val rowIndices = IntArray(items.size)
     private val lazyIndices = IntArray(items.size)
     val entries: List<TimelineEntry> = buildList {
-        var start = 0
-        while (start < items.size) {
-            val date = items[start].dateTaken
-            val dayEnd = (start + 1 until items.size).firstOrNull { items[it].dateTaken != date } ?: items.size
-            val heading = size
-            add(TimelineEntry.Day(date))
-            val dayStart = start
-            while (start < dayEnd) {
-                val rowEnd = (start + columns).coerceAtMost(dayEnd)
+        if (sortOrder.key == SortKey.DATE_TAKEN) {
+            // 按拍摄时间排序时保留日期标题；升序/降序都跟随排序后的条目顺序。
+            var start = 0
+            while (start < items.size) {
+                val date = items[start].dateTaken
+                val dayEnd = (start + 1 until items.size).firstOrNull { items[it].dateTaken != date } ?: items.size
+                val heading = size
+                add(TimelineEntry.Day(date))
+                val dayStart = start
+                while (start < dayEnd) {
+                    val rowEnd = (start + columns).coerceAtMost(dayEnd)
+                    val rowIndex = rows.size
+                    rows += MediaRowRange(start, rowEnd, if (start == dayStart) heading else size)
+                    for (index in start until rowEnd) {
+                        rowIndices[index] = rowIndex
+                        lazyIndices[index] = size
+                        add(TimelineEntry.Media(index, items[index].id))
+                    }
+                    start = rowEnd
+                }
+            }
+        } else {
+            // 按名称自然排序时不插日期标题，避免打乱名称顺序。
+            var start = 0
+            while (start < items.size) {
+                val rowEnd = (start + columns).coerceAtMost(items.size)
                 val rowIndex = rows.size
-                rows += MediaRowRange(start, rowEnd, if (start == dayStart) heading else size)
+                rows += MediaRowRange(start, rowEnd, size)
                 for (index in start until rowEnd) {
                     rowIndices[index] = rowIndex
                     lazyIndices[index] = size
@@ -292,6 +337,27 @@ private class GalleryTimeline(source: List<MediaItem>, val columns: Int) {
             }
         }
     }
+
+    private val lazyToRow: IntArray = IntArray(entries.size).also { arr ->
+        for (rowIndex in rows.indices) {
+            val start = rows[rowIndex].scrollAnchor.coerceIn(0, entries.size)
+            val end = (rows.getOrNull(rowIndex + 1)?.scrollAnchor ?: entries.size)
+                .coerceIn(0, entries.size)
+            if (end > start) {
+                for (i in start until end) arr[i] = rowIndex
+            }
+        }
+    }
+
+    val rowCount: Int get() = rows.size
+
+    fun scrollAnchorOfRow(row: Int): Int =
+        rows.getOrNull(row)?.scrollAnchor?.coerceIn(0, (entries.size - 1).coerceAtLeast(0)) ?: 0
+
+    fun rowForLazyIndex(index: Int): Int =
+        lazyToRow.getOrElse(index) { rows.lastIndex.coerceAtLeast(0) }
+
+    fun itemIndexAtRow(row: Int): Int = (row * columns).coerceIn(0, items.size)
 
     fun restoreIndex(id: String?, fallback: Int): Int? =
         if (items.isEmpty()) null else indicesById[id] ?: fallback.coerceIn(items.indices)

@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import com.nasphoto.tv.data.SettingsStore
 import com.nasphoto.tv.data.SlideshowMusic
 import com.nasphoto.tv.data.SlideshowProfile
+import com.nasphoto.tv.data.SlideshowStartMode
 import com.nasphoto.tv.ui.common.ScreenIdleGuard
 import com.nasphoto.tv.ui.library.DetailAction
 import com.nasphoto.tv.ui.library.TvFocusBox
@@ -53,6 +54,11 @@ internal fun SlideshowSettingsOverlay(
     slideshowKey: String,
     onClose: () -> Unit,
     onPlay: () -> Unit,
+    /** 文件夹放映：是否包含子文件夹；null 表示非文件夹入口，不显示该开关。 */
+    includeSubfolders: Boolean? = null,
+    onToggleIncludeSubfolders: (() -> Unit)? = null,
+    /** 文件夹放映：打开自定义文件夹顺序的排序页面（第8项）。 */
+    onOpenFolderOrderEditor: (() -> Unit)? = null,
 ) {
     val store = SettingsStore
     val context = LocalContext.current
@@ -151,6 +157,98 @@ internal fun SlideshowSettingsOverlay(
                         onStepLeft = { updateProfile { it.stepTransition(reverse = true) } },
                         onStepRight = { updateProfile { it.stepTransition(reverse = false) } },
                     )
+                    val startMode = store.slideshowStartMode
+                    val startModeText = when (startMode) {
+                        SlideshowStartMode.START_OVER -> SlideshowStartMode.START_OVER.label
+                        SlideshowStartMode.RESUME_LAST -> "从上次位置继续"
+                    }
+                    SettingsFocusRow(
+                        onConfirm = { store.toggleSlideshowStartMode() },
+                        onAdjust = {
+                            store.toggleSlideshowStartMode()
+                            true
+                        },
+                    ) { focused ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = TvDimen.SpaceM),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "开始位置",
+                                Modifier.weight(1f).padding(start = TvDimen.SpaceM),
+                                fontSize = TvType.Body,
+                                color = if (focused) TvColor.TextPrimary else TvColor.TextSecondary,
+                            )
+                            ValueChip(startModeText, focused)
+                        }
+                    }
+                    if (includeSubfolders != null && onToggleIncludeSubfolders != null) {
+                        SettingsFocusRow(
+                            onConfirm = onToggleIncludeSubfolders,
+                            onAdjust = {
+                                onToggleIncludeSubfolders()
+                                true
+                            },
+                        ) { focused ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = TvDimen.SpaceM),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "包含子文件夹",
+                                    Modifier.weight(1f).padding(start = TvDimen.SpaceM),
+                                    fontSize = TvType.Body,
+                                    color = if (focused) TvColor.TextPrimary else TvColor.TextSecondary,
+                                )
+                                ValueChip(if (includeSubfolders) "开" else "关", focused)
+                            }
+                        }
+                        if (includeSubfolders) {
+                            val folderOrder = store.folderOrder
+                            SettingsFocusRow(
+                                onConfirm = { store.toggleFolderOrder() },
+                                onAdjust = {
+                                    store.toggleFolderOrder()
+                                    true
+                                },
+                            ) { focused ->
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = TvDimen.SpaceM),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "文件夹顺序",
+                                        Modifier.weight(1f).padding(start = TvDimen.SpaceM),
+                                        fontSize = TvType.Body,
+                                        color = if (focused) TvColor.TextPrimary else TvColor.TextSecondary,
+                                    )
+                                    ValueChip(folderOrder.label, focused)
+                                }
+                            }
+                            if (onOpenFolderOrderEditor != null) {
+                                SettingsFocusRow(
+                                    onConfirm = onOpenFolderOrderEditor,
+                                    onAdjust = {
+                                        onOpenFolderOrderEditor()
+                                        true
+                                    },
+                                ) { focused ->
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = TvDimen.SpaceM),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            "编辑文件夹顺序",
+                                            Modifier.weight(1f).padding(start = TvDimen.SpaceM),
+                                            fontSize = TvType.Body,
+                                            color = if (focused) TvColor.TextPrimary else TvColor.TextSecondary,
+                                        )
+                                        ValueChip("打开排序页面", focused)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     fun toggleFrame() = updateProfile {
                         val frame = if (it.frame == SlideshowProfile.Frame.NONE) {
                             SlideshowProfile.Frame.WHITE

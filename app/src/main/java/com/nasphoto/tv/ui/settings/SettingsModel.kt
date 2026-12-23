@@ -50,6 +50,11 @@ enum class SettingsKey(
         "外观模式",
         "← → 切换：跟随系统 / 浅色·画廊白 / 深色·影院黑；看图、播放与屏保始终为深色",
     ),
+    APPEARANCE_FULL_DATE(
+        SettingsGroup.APPEARANCE,
+        "显示完整日期",
+        "开：日期包含年份（如 2026年10月7日）；关：使用短格式（10月7日）",
+    ),
 
     NAS_DEVICE(SettingsGroup.NAS, "名称", "显示在顶栏与本机的 NAS 名称"),
     NAS_HOST(SettingsGroup.NAS, "地址", "IP / 域名，或完整地址 http(s)://域名:端口/子路径"),
@@ -79,6 +84,7 @@ enum class SettingsKey(
     SS_KEN_BURNS(SettingsGroup.SCREENSAVER, "照片推拉", "让照片缓慢推近"),
     SS_SLIDESHOW_INTERVAL(SettingsGroup.SLIDESHOW, "幻灯片停留", "相册放映中每张照片播放多久"),
     SS_SLIDESHOW_TRANSITION(SettingsGroup.SLIDESHOW, "换片动效", "相册放映的换片效果"),
+    SS_START_MODE(SettingsGroup.SLIDESHOW, "开始位置", "从上次位置继续：从该相册/文件夹上次放映到的那张开始；从头开始：每次从第 1 张开始"),
     SS_MUSIC(SettingsGroup.SLIDESHOW, "背景音乐", "幻灯片/屏保时循环播放；可用手机上传音乐"),
     SS_PREVIEW(SettingsGroup.SCREENSAVER, "预览屏保", "仅全屏预览，不开启自动屏保"),
 
@@ -131,6 +137,9 @@ class SettingsActions(
     // ---------------- 外观 ----------------
     /** ← → / ENTER 切换外观模式，改动会立刻经 SettingsStore 触发根主题重组。 */
     fun cycleAppearance(reverse: Boolean = false) = store.cycleAppearance(reverse)
+
+    /** 切换日期是否显示年份（全局统一日期格式）。 */
+    fun toggleFullDate() = store.toggleShowFullDate()
 
     // ---------------- NAS ----------------
     fun setName(value: String) = store.updateNas { it.copy(name = value.ifBlank { "Home-NAS" }) }
@@ -299,6 +308,8 @@ class SettingsActions(
             )
         }
     }
+
+    fun toggleSlideshowStartMode() = store.toggleSlideshowStartMode()
 
     fun previewScreensaver() {
         onPreviewScreensaver()

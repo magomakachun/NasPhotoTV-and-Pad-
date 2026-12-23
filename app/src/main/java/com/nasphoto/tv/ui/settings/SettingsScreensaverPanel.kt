@@ -15,6 +15,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -34,7 +35,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,6 +46,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -52,6 +56,7 @@ import androidx.compose.ui.unit.sp
 import com.nasphoto.tv.R
 import com.nasphoto.tv.data.SettingsStore
 import com.nasphoto.tv.data.model.MediaItem
+import com.nasphoto.tv.data.formatDisplayDate
 import com.nasphoto.tv.data.model.ScreensaverSettings
 import com.nasphoto.tv.ui.common.MediaImage
 import com.nasphoto.tv.ui.screensaver.ScreensaverPhotoWall
@@ -307,6 +312,7 @@ private fun ClockThumb(
     showDate: Boolean,
 ) {
     val hhmm = two(now.hour) + ":" + two(now.minute)
+    val today = now.toLocalDate()
     when (style) {
         ScreensaverSettings.ClockStyle.CINEMA -> Box(Modifier.fillMaxSize()) {
             Column(Modifier.padding(TvDimen.SpaceL)) {
@@ -326,7 +332,7 @@ private fun ClockThumb(
                 )
                 if (showDate) {
                     Text(
-                        text = "${now.monthValue}月${now.dayOfMonth}日 · 星期${weekdayCn(now)}",
+                        text = "${formatDisplayDate(today)} · 星期${weekdayCn(now)}",
                         fontSize = 10.sp,
                         color = Color.White.copy(alpha = 0.60f),
                     )
@@ -358,7 +364,7 @@ private fun ClockThumb(
             ) {
                 if (showDate) {
                     Text(
-                        text = "星期${weekdayCn(now)} · ${now.monthValue}月${now.dayOfMonth}日",
+                        text = "星期${weekdayCn(now)} · ${formatDisplayDate(today)}",
                         fontSize = TvType.Tiny,
                         color = Color.White.copy(alpha = 0.62f),
                     )
@@ -387,7 +393,7 @@ private fun ClockThumb(
         ) {
             if (showDate) {
                 Text(
-                    text = "星期${weekdayCn(now)} · ${now.monthValue}月${now.dayOfMonth}日",
+                    text = "星期${weekdayCn(now)} · ${formatDisplayDate(today)}",
                     fontSize = TvType.Caption,
                     color = Color.White.copy(alpha = 0.66f),
                     letterSpacing = 3.sp,
@@ -414,7 +420,7 @@ private fun ClockThumb(
                 )
                 if (showDate) {
                     Text(
-                        text = "${now.monthValue}月${now.dayOfMonth}日",
+                        text = formatDisplayDate(today),
                         fontSize = TvType.Caption,
                         color = Color.White.copy(alpha = 0.55f),
                     )
@@ -444,7 +450,7 @@ private fun ClockThumb(
                     letterSpacing = 2.sp,
                 )
                 Text(
-                    text = "${now.monthValue}月${now.dayOfMonth}日",
+                    text = formatDisplayDate(today),
                     fontSize = TvType.Caption,
                     color = Color.White.copy(alpha = 0.62f),
                 )
@@ -622,9 +628,11 @@ private fun ChoiceStrip(
         Row(horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceXs)) {
             items.forEachIndexed { idx, label ->
                 val selected = idx == selectedIndex
+                val latestOnPick by rememberUpdatedState(onPick)
                 Box(
                     Modifier
                         .clip(CircleShape)
+                        .pointerInput(idx) { detectTapGestures { latestOnPick(idx) } }
                         .background(
                             if (selected) TvColor.Accent.copy(alpha = 0.18f)
                             else TvColor.SurfaceHigh.copy(alpha = 0.45f),

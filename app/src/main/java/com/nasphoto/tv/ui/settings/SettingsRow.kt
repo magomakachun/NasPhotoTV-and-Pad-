@@ -275,6 +275,7 @@ fun rowValueText(key: SettingsKey, store: SettingsStore, feedback: SettingsFeedb
         SettingsKey.SS_INTERVAL -> SettingsStore.formatInterval(s.photoIntervalSec)
         SettingsKey.SS_SLIDESHOW_INTERVAL -> SettingsStore.formatInterval(s.slideshowIntervalSec)
         SettingsKey.SS_SLIDESHOW_TRANSITION -> s.slideshowTransition.label
+        SettingsKey.SS_START_MODE -> store.slideshowStartMode.label
         SettingsKey.SS_CLOCK -> s.clockStyle.label
         SettingsKey.SS_BACKGROUND -> s.background.label
         SettingsKey.SS_MUSIC -> {
@@ -288,6 +289,7 @@ fun rowValueText(key: SettingsKey, store: SettingsStore, feedback: SettingsFeedb
         }
 
         SettingsKey.SS_DATE,
+        SettingsKey.APPEARANCE_FULL_DATE,
         SettingsKey.SS_NIGHT_DIM,
         SettingsKey.SS_KEN_BURNS,
         SettingsKey.SS_ENABLED,
@@ -327,6 +329,7 @@ fun toggleState(key: SettingsKey, store: SettingsStore): Boolean? {
     return when (key) {
         SettingsKey.SS_ENABLED -> s.enabled
         SettingsKey.SS_DATE -> s.showDate
+        SettingsKey.APPEARANCE_FULL_DATE -> store.showFullDate
         SettingsKey.SS_NIGHT_DIM -> s.nightDim
         SettingsKey.SS_KEN_BURNS -> s.kenBurns
         SettingsKey.PB_AUTOPLAY -> p.autoPlayNext

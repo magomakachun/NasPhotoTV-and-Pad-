@@ -79,7 +79,11 @@ data class ViewerRequest(
     val contextTitle: String,
     val startSlideshow: Boolean = false,
     val slideshowKey: String? = null,
+    /** 最后观看锚点作用域 key（账号 + 相册/集合）；放映换张与网格点开都写同一份锚点。 */
+    val anchorKey: String? = null,
     val requiresDisplayAuthorization: Boolean = false,
+    /** 放映范围提示（例：「文件夹 假期 (含子文件夹)」）；为空时不显示。 */
+    val scopeLabel: String = "",
 )
 
 /**

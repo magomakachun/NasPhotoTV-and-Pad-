@@ -97,11 +97,11 @@ private val ZHI = arrayOf("子", "丑", "寅", "卯", "辰", "巳", "午", "未"
 /** ISO dayOfWeek（1=周一）→「星期一」 */
 fun zhWeekday(date: LocalDate): String = WEEKDAY_CN[date.dayOfWeek.value - 1]
 
-/** "10月19日" */
-fun zhMonthDay(date: LocalDate): String = "${date.monthValue}月${date.dayOfMonth}日"
+/** 统一日期格式："2026年10月19日"（关闭「显示完整日期」后为 "10月19日"） */
+fun zhMonthDay(date: LocalDate): String = com.nasphoto.tv.data.formatDisplayDate(date)
 
-/** "2026年10月19日" */
-fun zhFullDate(date: LocalDate): String = "${date.year}年${date.monthValue}月${date.dayOfMonth}日"
+/** 完整日期（同样受「显示完整日期」开关控制） */
+fun zhFullDate(date: LocalDate): String = com.nasphoto.tv.data.formatDisplayDate(date)
 
 /** 「十月十九」风格（DATE_FOCUS 大字日期用） */
 fun zhMonthDayWords(date: LocalDate): String = "${MONTH_CN[date.monthValue - 1]}${zhLunarNum(date.dayOfMonth)}"

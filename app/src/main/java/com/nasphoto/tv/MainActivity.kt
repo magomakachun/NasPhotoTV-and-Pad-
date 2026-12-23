@@ -56,4 +56,10 @@ class MainActivity : ComponentActivity() {
         }
         return super.dispatchKeyEvent(event)
     }
+
+    /** 平板触控也计入「最后一次交互」，避免手指操作期间被空闲计时误判进入屏保。 */
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        lastUserInteractionMs = System.currentTimeMillis()
+        return super.dispatchTouchEvent(event)
+    }
 }

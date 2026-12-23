@@ -9,6 +9,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -19,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,6 +35,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
@@ -81,6 +86,7 @@ fun SettingsFocusRow(
     )
     val shape = RoundedCornerShape(TvDimen.RadiusM)
     val interaction = remember { MutableInteractionSource() }
+    val latestConfirm by rememberUpdatedState(onConfirm)
 
     Box(
         modifier = modifier
@@ -136,6 +142,22 @@ fun SettingsFocusRow(
                     Key.DirectionUp, Key.DirectionDown -> false
 
                     else -> false
+                }
+            }
+            // 触控追加：手指轻点 = 确认键行为（先让该行获得焦点以同步右栏预览，再执行 onConfirm）。
+            // 不在按下时 consume：否则父级纵向滚动容器收不到按下事件，会影响设置列表上下滚动。
+            // 只有抬手且未被滚动/拖动取消时才确认为轻点，此时消费抬起事件阻断继续分发（如「返回设置」
+            // 行点一次退多层）；拖动/滚动手势期间不消费也不触发 onConfirm。
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    val up = waitForUpOrCancellation()
+                    if (up != null) {
+                        up.consume()
+                        val confirm = latestConfirm ?: return@awaitEachGesture
+                        if (focusRequester != null) runCatching { focusRequester.requestFocus() }
+                        confirm()
+                    }
                 }
             },
     ) {

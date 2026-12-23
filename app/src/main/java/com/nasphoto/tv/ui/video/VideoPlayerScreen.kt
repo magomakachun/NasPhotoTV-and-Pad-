@@ -14,6 +14,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -61,6 +62,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -88,6 +90,7 @@ import com.nasphoto.tv.data.model.PortraitFit
 import com.nasphoto.tv.data.model.isPortraitVideo
 import com.nasphoto.tv.ui.common.MediaImage
 import com.nasphoto.tv.ui.library.TvFocusBox
+import com.nasphoto.tv.ui.viewer.MediaInfoDetails
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvType
@@ -126,6 +129,7 @@ fun VideoPlayerScreen(
 
     var index by remember { mutableIntStateOf(startIndex) }
     var controlsVisible by remember { mutableStateOf(true) }
+    var infoExpanded by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
     var controlsInteraction by remember { mutableIntStateOf(0) }
     var buffering by remember { mutableStateOf(true) }
@@ -321,6 +325,7 @@ fun VideoPlayerScreen(
     // 依赖 player：缓冲计划变化会重建播放器，新实例必须重新装载当前素材
     LaunchedEffect(player, index) {
         val item = videos.getOrNull(index) ?: return@LaunchedEffect
+        infoExpanded = false
         playError = null
         decodedSize = null
         // 换片必须把上一条的旋转状态清掉，否则「临时转了这一条」会误伤后面所有视频。
@@ -334,8 +339,8 @@ fun VideoPlayerScreen(
     }
 
     // 只由用户操作重置计时；进度变化不能取消自动隐藏。
-    LaunchedEffect(controlsVisible, isPlaying, controlsInteraction) {
-        if (controlsVisible && isPlaying) {
+    LaunchedEffect(controlsVisible, isPlaying, controlsInteraction, infoExpanded) {
+        if (controlsVisible && isPlaying && !infoExpanded) {
             delay(3200)
             controlsVisible = false
         }
@@ -356,7 +361,9 @@ fun VideoPlayerScreen(
         }
     }
 
-    BackHandler(onBack = onClose)
+    BackHandler(onBack = {
+        if (infoExpanded) infoExpanded = false else onClose()
+    })
 
     Box(
         modifier = modifier
@@ -366,7 +373,7 @@ fun VideoPlayerScreen(
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (event.key) {
                     Key.Back, Key.Escape -> {
-                        onClose()
+                        if (infoExpanded) infoExpanded = false else onClose()
                         true
                     }
 
@@ -415,6 +422,13 @@ fun VideoPlayerScreen(
                     // 复位到设置里的默认值：转错了不用连按三下绕回来。
                     Key.ProgramGreen -> {
                         manualRotation = settings.rotation
+                        showControls()
+                        true
+                    }
+
+                    // 信息面板：蓝键（空闲彩键，不占用旋转用的 MENU/INFO/红键）。
+                    Key.ProgramBlue -> {
+                        infoExpanded = !infoExpanded
                         showControls()
                         true
                     }
@@ -558,6 +572,23 @@ fun VideoPlayerScreen(
             )
         }
 
+        // 触控追加：轻点画面呼出/隐藏控制层（等同遥控器上/下键），不拦截按键逻辑。
+        if (err == null) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(controlsVisible, hasPlaybackError) {
+                        detectTapGestures(
+                            onTap = {
+                                if (!hasPlaybackError) {
+                                    if (controlsVisible) controlsVisible = false else showControls()
+                                }
+                            },
+                        )
+                    },
+            )
+        }
+
         AnimatedVisibility(
             visible = controlsVisible && err == null,
             enter = fadeIn(),
@@ -596,6 +627,24 @@ fun VideoPlayerScreen(
                         horizontalAlignment = Alignment.End,
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        // 触控追加：轻点「信息」切换信息面板（等同蓝键），不改变现有按键逻辑。
+                        Text(
+                            text = if (infoExpanded) "收起信息" else "信息",
+                            fontSize = TvType.Tiny,
+                            color = TvColor.Accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(TvDimen.RadiusS))
+                                .background(TvColor.AccentDim)
+                                .pointerInput(Unit) {
+                                    detectTapGestures(
+                                        onTap = {
+                                            infoExpanded = !infoExpanded
+                                            showControls()
+                                        },
+                                    )
+                                }
+                                .padding(horizontal = TvDimen.SpaceXs, vertical = 2.dp),
+                        )
                         Text(
                             text = if (effectiveDegrees != 0) {
                                 "已旋转 ${effectiveDegrees}° · MENU 继续 / 绿键复位"
@@ -641,6 +690,39 @@ fun VideoPlayerScreen(
                         .padding(horizontal = TvDimen.ScreenPadding, vertical = TvDimen.SpaceM),
                 ) {
                     PlaybackProgress(player = player, isPlaying = isPlaying)
+                }
+            }
+        }
+
+        // 信息面板：与看图页共用 MediaInfoDetails；缺失字段整行隐藏，视频/实况/全景均不崩溃。
+        val infoItem = videos.getOrNull(index)
+        AnimatedVisibility(
+            visible = infoExpanded && infoItem != null && err == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = TvDimen.ScreenPadding),
+        ) {
+            if (infoItem != null) {
+                Column(
+                    Modifier
+                        .widthIn(max = 420.dp)
+                        .clip(RoundedCornerShape(TvDimen.RadiusS))
+                        .background(Color.Black.copy(alpha = 0.82f))
+                        .pointerInput(Unit) { detectTapGestures { } }
+                        .padding(horizontal = TvDimen.SpaceM, vertical = TvDimen.SpaceM),
+                ) {
+                    Text(
+                        text = infoItem.title.ifBlank { "未命名的视频" },
+                        color = TvColor.TextPrimary,
+                        fontSize = TvType.CardTitle,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(TvDimen.SpaceS))
+                    MediaInfoDetails(item = infoItem, contextTitle = contextTitle)
                 }
             }
         }
@@ -792,7 +874,7 @@ private fun PlaybackProgress(player: Player, isPlaying: Boolean) {
             )
             Spacer(Modifier.weight(1f))
             Text(
-                text = "ENTER 播放/暂停 · ←→ 快进 10 秒 · BACK 返回",
+                text = "ENTER 播放/暂停 · ←→ 快进 10 秒 · 蓝键信息 · BACK 返回",
                 fontSize = TvType.Tiny,
                 color = TvColor.TextTertiary,
             )

@@ -2,6 +2,32 @@
 
 > **在电视上看 NAS 里的照片与视频，并把电视变成一台会呼吸的电子相框。**
 
+## 关于本仓库（来源与性质）
+
+本仓库是 [SMTM-PH/NasPhotoTV](https://github.com/SMTM-PH/NasPhotoTV) 的**个人修改版（Fork）**，
+沿用原项目的 [Apache License 2.0](LICENSE)，完整保留原版权声明、[NOTICE](NOTICE) 与源码中的
+`Copyright 2026 SMTM-PH and NasPhotoTV contributors` 署名。
+
+- **修改者背景**：本人没有软件开发经验。本仓库相对上游的全部改动均由 AI 工具辅助完成，
+  本人未逐行审查代码，也未做专业的安全审计、兼容性测试或长期维护。
+- **使用提示**：改动仅供个人学习与自用，可能包含错误、缺陷或安全风险；不提供技术支持与任何担保，
+  遇到问题请以原版为准。
+- **非官方声明**：本仓库与原作者、SMTM-PH 及飞牛（fnOS）官方均无关联，不代表其立场，也未获得其背书。
+- **改动清单**：见 [docs/fork-changes.md](docs/fork-changes.md)；下文提到的下载链接与在线更新源默认指向上游原版。
+
+## 本改版新增与调整（相对上游）
+
+在 [SMTM-PH/NasPhotoTV](https://github.com/SMTM-PH/NasPhotoTV) 1.2.17 的基础上，主要补强了**平板 / 触控与大屏浏览体验**：
+
+- **平板触控适配**：设置页触摸返回只退一层、不再直接退出应用；确认点击才消费触摸，避免列表滚动被吞；排序项、右侧滚动条、文件夹拖动排序均支持手指直接操作。
+- **排序与文件夹顺序**：图库 / 相册 / 文件夹支持「拍摄时间 / 名称」自然排序与升降序，并按入口独立存档（自动迁移旧排序设置）；文件夹放映可开关「包含子文件夹」，文件夹间顺序支持名称升序、名称降序和自定义拖动排序（按层级保存）。
+- **大屏网格浏览**：图库、相册、文件夹网格新增右侧可拖动滚动条；进入页面或切换排序时回到顶部；从看图返回保留原滚动位置与焦点。
+- **看图与照片信息**：信息面板扩展到拍摄元数据、文件位置与 GPS，适配真实 fnOS 字段并去重机型、隐藏缺失项；统一日期显示带年份，新增「显示完整日期」开关；视频播放器共用详情视图。
+- **放映与进度**：单张放映进度条 + 左上角「当前张 / 总张数」计数，点开可拖动跳转；按相册 / 文件夹记住放映位置，支持「从上次位置继续 / 从头开始」，新队列按图片 ID 续播。
+- **稳定性与诊断**：重进相册保留详情状态并命中缓存；看图页系统返回键兜底；NPT-DIAG 诊断日志与脱敏；新增 7 个 JVM 单测。
+
+> 以上改动多数在 `项目约定.md` 中标注为「代码完成、真机待验」，逐文件清单见 [docs/fork-changes.md](docs/fork-changes.md)。
+
 Android TV 客户端（Kotlin + Jetpack Compose，单 Activity、纯 Compose）。数据来自真实飞牛 fnOS 相册：
 局域网自动发现、WSS 加密登录、签名 HTTP、AccessToken 串流原片；屏保对标 iPhone StandBy ——
 大号时钟、照片氛围、防烧屏。另有原生 tvOS 版本，见 [apple/README.md](apple/README.md)。
@@ -328,6 +354,7 @@ emulator -avd tv36 -no-window -no-audio -no-snapshot \
 
 | 文档 | 内容 |
 |---|---|
+| [docs/fork-changes.md](docs/fork-changes.md) | 本个人 AI 辅助改版相对上游的改动清单与声明 |
 | [CONTRACT.md](CONTRACT.md) | 团队协作契约：公共文件、遥控器交互、编译约定 |
 | [DESIGN.md](DESIGN.md) | 设计规范：token、布局、焦点、屏保、动效、可访问性 |
 | [docs/acceptance.md](docs/acceptance.md) | 按页面列出的验收清单 |

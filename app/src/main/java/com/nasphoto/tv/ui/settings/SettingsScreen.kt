@@ -5,6 +5,7 @@
 
 package com.nasphoto.tv.ui.settings
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -224,31 +225,52 @@ fun SettingsScreen(
         }
     }
 
-    // BACK：挂在整页根节点（preview 阶段），任何焦点位置都能退出
+    // 统一返回处理：先逐层关闭设置页内的浮层（音乐 / 两步验证 / 展示相册 / 输入 / 设计细节），
+    // 都不存在时才退出设置页回到上一层。所有路径（硬件返回键 + 系统返回手势）共用这一份逻辑，
+    // 处理完立刻消费事件并阻断继续分发，避免一次返回被处理两次。
+    fun closeTopLayer(): Boolean = when {
+        feedback.musicPanel -> {
+            feedback.musicPanel = false
+            true
+        }
+
+        feedback.twoFactor != null -> {
+            // 两步验证浮层在最上层：BACK 只取消验证，不能顺手退出整个设置页
+            feedback.cancelTwoFactor()
+            true
+        }
+
+        displayAlbumsOpen -> {
+            closeDisplayAlbums()
+            true
+        }
+
+        textTarget != null -> {
+            textTarget = null
+            true
+        }
+
+        feedback.showDesignDetail -> {
+            feedback.showDesignDetail = false
+            true
+        }
+
+        else -> false
+    }
+
+    // 系统返回手势 / 返回键（平板触控）：设置页始终注册，只退一层，绝不直接结束 Activity。
+    BackHandler {
+        if (!closeTopLayer()) onClose()
+    }
+
+    // 硬件 BACK 键：挂在整页根节点（preview 阶段），处理完同时消费 KeyDown / KeyUp 阻断继续分发。
     SettingsBackdrop(
         modifier
             .fillMaxSize()
             .onPreviewKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                if (event.key == Key.Back || event.key == Key.Escape) {
-                    if (feedback.musicPanel) {
-                        feedback.musicPanel = false
-                    } else if (feedback.twoFactor != null) {
-                        // 两步验证浮层在最上层：BACK 只取消验证，不能顺手退出整个设置页
-                        feedback.cancelTwoFactor()
-                    } else if (displayAlbumsOpen) {
-                        closeDisplayAlbums()
-                    } else if (textTarget != null) {
-                        textTarget = null
-                    } else if (feedback.showDesignDetail) {
-                        feedback.showDesignDetail = false
-                    } else {
-                        onClose()
-                    }
-                    true
-                } else {
-                    false
-                }
+                if (event.key != Key.Back && event.key != Key.Escape) return@onPreviewKeyEvent false
+                if (event.type == KeyEventType.KeyDown && !closeTopLayer()) onClose()
+                true
             },
     ) {
         Column(Modifier.fillMaxSize()) {
@@ -667,6 +689,7 @@ private fun textEditSpec(key: SettingsKey, store: SettingsStore): TextEditSpec =
  */
 private fun stepAction(key: SettingsKey, actions: SettingsActions): ((Boolean) -> Unit)? = when (key) {
     SettingsKey.APPEARANCE_MODE -> { isLeft -> actions.cycleAppearance(reverse = isLeft) }
+    SettingsKey.APPEARANCE_FULL_DATE -> { _ -> actions.toggleFullDate() }
     SettingsKey.SS_ENABLED -> { _ -> actions.toggleScreensaver() }
     SettingsKey.SS_IDLE -> { _ -> actions.cycleIdleTimeout() }
     SettingsKey.SS_MODE -> { isLeft -> actions.cycleMode(reverse = isLeft) }
@@ -675,6 +698,7 @@ private fun stepAction(key: SettingsKey, actions: SettingsActions): ((Boolean) -
     SettingsKey.SS_INTERVAL -> { _ -> actions.cyclePhotoInterval() }
     SettingsKey.SS_SLIDESHOW_INTERVAL -> { left -> actions.cycleSlideshowInterval(left) }
     SettingsKey.SS_SLIDESHOW_TRANSITION -> { left -> actions.cycleSlideshowTransition(left) }
+    SettingsKey.SS_START_MODE -> { _ -> actions.toggleSlideshowStartMode() }
     SettingsKey.SS_CLOCK -> { _ -> actions.cycleClockStyle() }
     SettingsKey.SS_BACKGROUND -> { _ -> actions.cycleBackground() }
     SettingsKey.SS_DATE -> { _ -> actions.toggleDate() }

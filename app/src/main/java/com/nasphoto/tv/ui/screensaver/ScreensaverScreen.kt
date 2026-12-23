@@ -13,6 +13,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -43,6 +44,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -79,6 +81,8 @@ fun ScreensaverScreen(
     photos: List<MediaItem>,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 当前显示范围提示（例：「文件夹 假期 (含子文件夹)」）；进入后短暂显示。 */
+    scopeLabel: String = "",
 ) {
     // 屏保展示期间循环播放背景音乐（无音乐文件时自动静默）
     SlideshowMusicEffect(active = true)
@@ -100,6 +104,16 @@ fun ScreensaverScreen(
         while (true) {
             delay(interval)
             photoIndex = (photoIndex + 1) % pool.size
+        }
+    }
+
+    // 范围提示：进入后显示 8 秒（与退出提示一致），避免误以为在播全部照片。
+    var scopeHintVisible by remember(scopeLabel) { mutableStateOf(scopeLabel.isNotBlank()) }
+    LaunchedEffect(scopeLabel) {
+        scopeHintVisible = scopeLabel.isNotBlank()
+        if (scopeLabel.isNotBlank()) {
+            delay(8000)
+            scopeHintVisible = false
         }
     }
 
@@ -137,7 +151,9 @@ fun ScreensaverScreen(
             .onKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown) exitOnce()
                 true // KeyDown/KeyUp 都吞掉：保证不会同时触发别的动作
-            },
+            }
+            // 触控追加：任意位置轻点即退出屏保（与「任意键退出」一致），不改变按键逻辑。
+            .pointerInput(Unit) { detectTapGestures(onTap = { exitOnce() }) },
     ) {
         if (settings.mode == ScreensaverSettings.Mode.PHOTO_WALL && pool.size > 1) {
             ScreensaverPhotoWall(pool, photoIndex, Modifier.fillMaxSize())
@@ -152,6 +168,29 @@ fun ScreensaverScreen(
                 )
                 ScreensaverSettings.BackgroundStyle.AURORA -> AuroraBackground(Modifier.fillMaxSize())
                 ScreensaverSettings.BackgroundStyle.BLACK -> BlackBackground(Modifier.fillMaxSize())
+            }
+        }
+
+        if (scopeLabel.isNotBlank()) {
+            val scopeAlpha by animateFloatAsState(
+                targetValue = if (scopeHintVisible) 1f else 0f,
+                animationSpec = tween(600, easing = FastOutSlowInEasing),
+                label = "scopeHint",
+            )
+            if (scopeAlpha > 0.001f) {
+                Text(
+                    text = scopeLabel,
+                    color = Color.White.copy(alpha = 0.62f),
+                    fontSize = TvType.Tiny,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = TvDimen.ScreenPadding, bottom = 40.dp)
+                        .graphicsLayer { alpha = scopeAlpha }
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .padding(horizontal = TvDimen.SpaceM, vertical = 10.dp),
+                )
             }
         }
 

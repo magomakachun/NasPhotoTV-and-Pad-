@@ -70,6 +70,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nasphoto.tv.data.formatDisplayDate
+import com.nasphoto.tv.data.formatDisplayYearMonth
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.ui.common.MediaImage
@@ -540,7 +542,7 @@ private fun DayReader(
         },
     ) {
         AlbumHeader(
-            "${date.year} 年 ${date.monthValue} 月 ${date.dayOfMonth} 日",
+            formatDisplayDate(date),
             "${photos.size} 张照片",
             onBack,
             back,
@@ -604,7 +606,7 @@ private fun PaperSpread(date: LocalDate, photos: List<MediaItem>, modifier: Modi
         Column(
             Modifier.weight(0.42f).fillMaxHeight().padding(TvDimen.SpaceM),
         ) {
-            Text("${date.year} 年 · ${date.monthValue} 月", color = BookSecondary, fontSize = TvType.Caption)
+            Text(formatDisplayYearMonth(date), color = BookSecondary, fontSize = TvType.Caption)
             Text(
                 "${date.dayOfMonth} 日",
                 color = BookInk,
@@ -643,7 +645,7 @@ private fun BookPhoto(photo: MediaItem, modifier: Modifier, width: Int) {
         )
         Spacer(Modifier.height(TvDimen.SpaceXs))
         Text(
-            "${photo.dateTaken.monthValue} 月 ${photo.dateTaken.dayOfMonth} 日",
+            formatDisplayDate(photo.dateTaken),
             color = BookSecondary,
             fontSize = TvType.Caption,
             maxLines = 1,

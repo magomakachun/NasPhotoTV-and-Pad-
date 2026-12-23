@@ -14,6 +14,7 @@ import com.nasphoto.tv.data.model.Person
 import com.nasphoto.tv.ui.AppRoute
 import com.nasphoto.tv.ui.LibraryState
 import java.time.LocalDate
+import com.nasphoto.tv.data.formatDisplayDate
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
@@ -201,9 +202,9 @@ fun buildMemories(items: List<MediaItem>, today: LocalDate = LocalDate.now()): L
                 .thenByDescending { it.captureTime })
             val firstDate = list.last().dateTaken
             val lastDate = list.first().dateTaken
-            val start = "${firstDate.monthValue} 月 ${firstDate.dayOfMonth} 日"
+            val start = formatDisplayDate(firstDate)
             val range = if (firstDate == lastDate) start
-                else "$start – ${lastDate.monthValue} 月 ${lastDate.dayOfMonth} 日"
+                else "$start – ${formatDisplayDate(lastDate)}"
             ChronoBucket(
                 key = "mem-today-$year",
                 title = "$year 年这几天",
@@ -367,13 +368,11 @@ fun formatDuration(ms: Long): String {
     return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s) else String.format(Locale.US, "%d:%02d", m, s)
 }
 
-private val heroDateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日", Locale.CHINA)
-private val shortDateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("M月d日", Locale.CHINA)
 private val weekdayFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE", Locale.CHINA)
 private val shortWeekdayFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE", Locale.CHINA)
 
-fun formatHeroDate(d: LocalDate): String = heroDateFmt.format(d)
-fun formatShortDate(d: LocalDate): String = shortDateFmt.format(d)
+fun formatHeroDate(d: LocalDate): String = formatDisplayDate(d)
+fun formatShortDate(d: LocalDate): String = formatDisplayDate(d)
 fun formatWeekdayShort(d: LocalDate): String = shortWeekdayFmt.format(d)
 private fun zhWeekday(d: LocalDate): String = weekdayFmt.format(d)
 

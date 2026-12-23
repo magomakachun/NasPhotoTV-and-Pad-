@@ -38,3 +38,20 @@ Trademarks
 "fnOS" / "飞牛" and other third-party product names are trademarks of
 their respective owners. This project is an independent, unofficial
 client and is not affiliated with or endorsed by those owners.
+
+Derivative Work Notice / 个人改版说明
+-------------------------------------
+
+This repository is a personal derivative work ("Fork") of
+https://github.com/SMTM-PH/NasPhotoTV, licensed under Apache-2.0.
+All original copyright and attribution notices above are preserved unchanged.
+
+Modifications were made by the maintainer of this fork with AI assistance.
+The modifier has no software development experience and did not perform
+professional code review or security auditing. Changed files and a summary
+of changes are listed in docs/fork-changes.md. This is an unofficial personal
+build and is not affiliated with or endorsed by the original authors.
+
+本仓库为 https://github.com/SMTM-PH/NasPhotoTV 的个人 AI 辅助改版，原版权与
+归属声明均原样保留。修改者没有软件开发经验，改动由 AI 工具辅助完成，
+未做专业代码审查与安全审计，仅供个人学习与自用，与原作者及上游项目无关联。

@@ -139,11 +139,16 @@ class PendingFocus {
         token += 1
     }
 
-    fun consume(which: Int) {
-        if (token == which) {
+    private var consumedToken: Int = 0
+
+    fun consume(which: Int): Boolean {
+        if (token == which && consumedToken != which) {
+            consumedToken = which
             direct = null
             block = null
+            return true
         }
+        return false
     }
 }
 

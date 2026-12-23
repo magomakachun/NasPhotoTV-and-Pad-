@@ -31,10 +31,17 @@ android {
             enableV2Signing = true
         }
         create("release") {
-            // 正式签名：keystore 不进 git（见 .gitignore），密码在本机 keystore/pass.txt。
-            // 首次生成：keytool -genkeypair -keystore keystore/release.jks -alias nasphototv ...
-            val ksFile = rootProject.file("keystore/release.jks")
-            val passFile = rootProject.file("keystore/pass.txt")
+            // 正式签名：keystore 与密码放在项目目录之外（~/.keystores/nasphototv/），不进 git。
+            // 注意：以后所有升级必须复用同一个 keystore，否则无法覆盖安装。
+            // 可用 -Pnasphototv.keystore=... -Pnasphototv.keystorePassFile=... 覆盖。
+            val ksFile = providers.gradleProperty("nasphototv.keystore")
+                .map { File(it) }
+                .orElse(File(System.getProperty("user.home"), ".keystores/nasphototv/release.jks"))
+                .get()
+            val passFile = providers.gradleProperty("nasphototv.keystorePassFile")
+                .map { File(it) }
+                .orElse(File(System.getProperty("user.home"), ".keystores/nasphototv/pass.txt"))
+                .get()
             if (ksFile.exists() && passFile.exists()) {
                 storeFile = ksFile
                 storePassword = passFile.readText().trim()
@@ -46,11 +53,16 @@ android {
         }
     }
 
+    val releaseKeystore = providers.gradleProperty("nasphototv.keystore")
+        .map { File(it) }
+        .orElse(File(System.getProperty("user.home"), ".keystores/nasphototv/release.jks"))
+        .get()
+
     buildTypes {
         release {
             isMinifyEnabled = false
             // 有正式 keystore 时 release 用正式签名；没有则退回 debug 签名，保证 CI 可构建
-            signingConfig = if (rootProject.file("keystore/release.jks").exists()) {
+            signingConfig = if (releaseKeystore.exists()) {
                 signingConfigs.getByName("release")
             } else {
                 signingConfigs.getByName("debug")
